@@ -19,8 +19,31 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  preflight:
+    name: Check Release State
+    runs-on: ubuntu-latest
+    outputs:
+      should_build: ${{ steps.check.outputs.should_build }}
+    steps:
+      - name: Check whether release already has latest.json
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HAS_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
+        run: |
+          if [ "${{ github.ref_type }}" = "tag" ] && [ "${HAS_KEY}" != "true" ]; then
+            if gh release view "${{ github.ref_name }}" --repo "${{ github.repository }}" --json assets -q '.assets[].name' 2>/dev/null | grep -qx "latest.json"; then
+              echo "Release ${{ github.ref_name }} already published with signed latest.json; skipping CI rebuild until TAURI_SIGNING_PRIVATE_KEY is configured."
+              echo "should_build=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+          echo "should_build=true" >> "$GITHUB_OUTPUT"
+
   build-windows:
     name: Build Windows ${{ matrix.arch }}
+    needs: preflight
+    if: needs.preflight.outputs.should_build == 'true'
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
