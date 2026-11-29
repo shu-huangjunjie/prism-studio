@@ -49,3 +49,13 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build_installers.p
 # 同步版本号并推 tag 触发 GitHub Actions 自动编译双架构发版
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\release-tag.ps1 -Version 1.0.1 -Push
 ```
+
+---
+
+## 前身项目与历史归档
+
+**PrismStudio** 由以下两个独立前身项目彻底重构融合而成，原仓库均已在 GitHub 归档（Read-only Archive）供历史参考，后续所有新功能与版本更新均统一维护在本仓库：
+
+- [shu-huangjunjie/md-pdf-viewer](https://github.com/shu-huangjunjie/md-pdf-viewer)（已归档）：原棱镜工坊多语言代码与 Markdown / LaTeX / PDF 科研文档工作台
+- [shu-huangjunjie/ai-session-tools](https://github.com/shu-huangjunjie/ai-session-tools)（已归档）：原 Context Vault 本地 AI 会话管理、恢复、备份与导出工具
+
