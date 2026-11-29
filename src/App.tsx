@@ -1,0 +1,496 @@
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { getCurrentWebview } from '@tauri-apps/api/webview';
+import { getCurrentWindow } from '@tauri-apps/api/window';
+import { isTauriRuntime } from '@prism/api/client';
+import type { PrismBridgeAction, ThemeMode } from '@prism/types';
+import { PrismWorkbench } from '@prism/PrismWorkbench';
+import { VaultWorkspace, type VaultTab } from '@vault/VaultWorkspace';
+import { inProcessBridge } from './bridge/inProcessBridge';
+import {
+  AppUpdaterModal,
+  type UpdaterUiStatus,
+} from './components/AppUpdaterModal';
+import { UnifiedNavRail, type UnifiedAppPage } from './components/UnifiedNavRail';
+import {
+  checkForAppUpdate,
+  FALLBACK_APP_VERSION,
+  formatUpdateError,
+  getAppRuntimeInfo,
+  getCurrentAppVersion,
+  type AppRuntimeInfo,
+  type AvailableAppUpdate,
+  type UpdateDownloadProgress,
+} from './utils/appUpdater';
+
+const VAULT_TABS: VaultTab[] = ['sessions', 'skills', 'mcp', 'accounts'];
+
+function isVaultTab(page: UnifiedAppPage): page is VaultTab {
+  return (VAULT_TABS as string[]).includes(page);
+}
+
+export const App: React.FC = () => {
+  const [page, setPage] = useState<UnifiedAppPage>('workbench');
+  const [lastVaultTab, setLastVaultTab] = useState<VaultTab>('sessions');
+  const [vaultMounted, setVaultMounted] = useState<boolean>(false);
+  const [quickLaunchOpen, setQuickLaunchOpen] = useState<boolean>(false);
+
+  // In-app GitHub Releases auto-updater state
+  const [updaterOpen, setUpdaterOpen] = useState<boolean>(false);
+  const [updaterStatus, setUpdaterStatus] = useState<UpdaterUiStatus>('idle');
+  const [currentVersion, setCurrentVersion] = useState<string>(FALLBACK_APP_VERSION);
+  const [runtimeInfo, setRuntimeInfo] = useState<AppRuntimeInfo>({
+    isPortable: false,
+    arch: 'x64',
+    exePath: '',
+  });
+  const [availableUpdate, setAvailableUpdate] = useState<AvailableAppUpdate | null>(
+    null
+  );
+  const [updateProgress, setUpdateProgress] =
+    useState<UpdateDownloadProgress | null>(null);
+  const [updateError, setUpdateError] = useState<string | null>(null);
+  const [updateBannerDismissed, setUpdateBannerDismissed] =
+    useState<boolean>(false);
+
+  const [theme, setTheme] = useState<ThemeMode>(() => {
+    const saved =
+      localStorage.getItem('ps_theme_cache') || localStorage.getItem('cv_theme_v2');
+    if (saved === 'dark' || saved === 'sepia' || saved === 'light') {
+      return saved;
+    }
+    return 'light';
+  });
+
+  const [uiZoom, setUiZoom] = useState<number>(() => {
+    try {
+      const raw = Number(localStorage.getItem('ps_ui_zoom'));
+      if (Number.isFinite(raw) && raw >= 0.7 && raw <= 1.8) {
+        return Number(raw.toFixed(2));
+      }
+    } catch {
+      // Ignore storage errors
+    }
+    return 1;
+  });
+  const [uiZoomHud, setUiZoomHud] = useState<number | null>(null);
+  const uiZoomHudTimerRef = useRef<number | null>(null);
+  const uiWheelAccumRef = useRef<number>(0);
+
+  const showUiZoomHud = useCallback((nextZoom: number) => {
+    setUiZoomHud(nextZoom);
+    if (uiZoomHudTimerRef.current !== null) {
+      window.clearTimeout(uiZoomHudTimerRef.current);
+    }
+    uiZoomHudTimerRef.current = window.setTimeout(() => {
+      setUiZoomHud(null);
+    }, 1400);
+  }, []);
+
+  const applyUiZoom = useCallback(
+    (updater: (prev: number) => number) => {
+      setUiZoom((prev) => {
+        const next = Math.min(1.8, Math.max(0.7, Number(updater(prev).toFixed(2))));
+        showUiZoomHud(next);
+        return next;
+      });
+    },
+    [showUiZoomHud]
+  );
+
+  // Sync Tauri WebView zoom factor & persist across restarts
+  useEffect(() => {
+    try {
+      localStorage.setItem('ps_ui_zoom', String(uiZoom));
+    } catch {
+      // Ignore storage errors
+    }
+    if (isTauriRuntime()) {
+      void getCurrentWebview()
+        .setZoom(uiZoom)
+        .catch(() => {});
+    }
+  }, [uiZoom]);
+
+  useEffect(() => {
+    return () => {
+      if (uiZoomHudTimerRef.current !== null) {
+        window.clearTimeout(uiZoomHudTimerRef.current);
+      }
+    };
+  }, []);
+
+  // Context-aware UI zoom via Ctrl + Wheel:
+  // - Inside ImagePane / PdfPane / Lightbox: zoom ONLY the image or PDF
+  // - Inside Markdown / Code editor: zoom ONLY document/code font size
+  // - Anywhere else on the app UI (sidebar, topbar, nav rail, welcome, file info, Vault): zoom the entire UI
+  useEffect(() => {
+    const onWheel = (e: WheelEvent) => {
+      if (!(e.ctrlKey || e.metaKey)) {
+        uiWheelAccumRef.current = 0;
+        return;
+      }
+      const target = e.target as HTMLElement | null;
+      if (
+        target?.closest(
+          '[data-lightbox-modal="true"], [data-pdf-zoom-host="true"], [data-image-zoom-host="true"], [data-doc-zoom-host="true"]'
+        )
+      ) {
+        // Prevent browser default zoom; let the specific pane handle its own zoom
+        e.preventDefault();
+        return;
+      }
+
+      e.preventDefault();
+      if (e.deltaY === 0) return;
+
+      const stepDelta = 0.05;
+      if (Math.abs(e.deltaY) >= 40) {
+        uiWheelAccumRef.current = 0;
+        applyUiZoom((z) => z + (e.deltaY < 0 ? stepDelta : -stepDelta));
+      } else {
+        uiWheelAccumRef.current += e.deltaY;
+        if (Math.abs(uiWheelAccumRef.current) >= 32) {
+          const dir = uiWheelAccumRef.current < 0 ? 1 : -1;
+          uiWheelAccumRef.current = 0;
+          applyUiZoom((z) => z + dir * stepDelta);
+        }
+      }
+    };
+
+    window.addEventListener('wheel', onWheel, { passive: false, capture: true });
+    return () => {
+      window.removeEventListener('wheel', onWheel, { capture: true });
+    };
+  }, [applyUiZoom]);
+
+  // Allow resetting UI zoom via Ctrl+0 (when on Vault pages or via Ctrl+Shift+0 anywhere)
+  useEffect(() => {
+    const onResetKey = (e: KeyboardEvent) => {
+      const mod = e.ctrlKey || e.metaKey;
+      if (!mod) return;
+      if (e.key === '0' && (e.shiftKey || page !== 'workbench')) {
+        e.preventDefault();
+        applyUiZoom(() => 1);
+      } else if (page !== 'workbench' && (e.key === '=' || e.key === '+')) {
+        e.preventDefault();
+        applyUiZoom((z) => z + 0.05);
+      } else if (page !== 'workbench' && e.key === '-') {
+        e.preventDefault();
+        applyUiZoom((z) => z - 0.05);
+      }
+    };
+    const onExternalReset = () => applyUiZoom(() => 1);
+    window.addEventListener('keydown', onResetKey);
+    window.addEventListener('prism://reset-ui-zoom', onExternalReset);
+    return () => {
+      window.removeEventListener('keydown', onResetKey);
+      window.removeEventListener('prism://reset-ui-zoom', onExternalReset);
+    };
+  }, [applyUiZoom, page]);
+
+  // Synchronize both PrismStudio (`data-theme`) and Context Vault (`.dark` class)
+  useEffect(() => {
+    document.documentElement.setAttribute('data-theme', theme);
+    document.documentElement.classList.toggle('dark', theme === 'dark');
+    try {
+      localStorage.setItem('ps_theme_cache', theme);
+      localStorage.setItem('cv_theme_v2', theme === 'dark' ? 'dark' : 'light');
+    } catch {
+      // Ignore storage errors in restricted environments
+    }
+  }, [theme]);
+
+  const handleChangeTheme = useCallback((next: ThemeMode) => {
+    setTheme(next);
+  }, []);
+
+  const handleToggleRailTheme = useCallback(() => {
+    setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
+  }, []);
+
+  const handlePageChange = useCallback((next: UnifiedAppPage) => {
+    setPage(next);
+    if (isVaultTab(next)) {
+      setLastVaultTab(next);
+      setVaultMounted(true);
+    }
+  }, []);
+
+  const handleActivateWorkbench = useCallback(() => {
+    setPage('workbench');
+  }, []);
+
+  const handleOpenInWorkbench = useCallback((action: PrismBridgeAction) => {
+    setPage('workbench');
+    inProcessBridge.dispatchToWorkbench(action);
+  }, []);
+
+  const handleOpenInVault = useCallback(
+    (conversationId?: string | null, projectPath?: string | null) => {
+      setVaultMounted(true);
+      setLastVaultTab('sessions');
+      setPage('sessions');
+      inProcessBridge.dispatchToVault({
+        conversationId: conversationId ?? undefined,
+        projectPath: projectPath ?? undefined,
+      });
+    },
+    []
+  );
+
+  const handleOpenQuickLaunch = useCallback(() => {
+    setVaultMounted(true);
+    setQuickLaunchOpen(true);
+  }, []);
+
+  const runUpdateCheck = useCallback(async (silent: boolean) => {
+    if (!silent) {
+      setUpdaterStatus('checking');
+      setUpdateError(null);
+      setUpdateProgress(null);
+    }
+    try {
+      const result = await checkForAppUpdate();
+      setCurrentVersion(result.currentVersion);
+      setRuntimeInfo(result.runtime);
+      if (result.status === 'available') {
+        setAvailableUpdate(result.update);
+        setUpdaterStatus('available');
+        setUpdateBannerDismissed(false);
+      } else if (result.status === 'up-to-date') {
+        setAvailableUpdate(null);
+        if (!silent) {
+          setUpdaterStatus('up-to-date');
+        }
+      } else {
+        setAvailableUpdate(null);
+        if (!silent) {
+          setUpdaterStatus('unsupported');
+        }
+      }
+    } catch (err) {
+      if (!silent) {
+        setUpdateError(formatUpdateError(err));
+        setUpdaterStatus('error');
+      }
+    }
+  }, []);
+
+  const handleOpenUpdater = useCallback(() => {
+    setUpdaterOpen(true);
+    if (
+      updaterStatus === 'idle' ||
+      updaterStatus === 'error' ||
+      updaterStatus === 'up-to-date'
+    ) {
+      void runUpdateCheck(false);
+    }
+  }, [runUpdateCheck, updaterStatus]);
+
+  const handleInstallUpdate = useCallback(async () => {
+    if (!availableUpdate) return;
+    setUpdateError(null);
+    setUpdateProgress({ downloadedBytes: 0, totalBytes: null, percent: 0 });
+    setUpdaterStatus('downloading');
+    try {
+      await availableUpdate.install((progress) => {
+        setUpdateProgress(progress);
+        if (progress.percent === 100) {
+          setUpdaterStatus('installing');
+        }
+      });
+    } catch (err) {
+      setUpdateError(formatUpdateError(err));
+      setUpdaterStatus('error');
+    }
+  }, [availableUpdate]);
+
+  // Load local version/runtime info and run a quiet startup update check in desktop builds
+  useEffect(() => {
+    let active = true;
+    void Promise.all([getCurrentAppVersion(), getAppRuntimeInfo()]).then(
+      ([ver, rt]) => {
+        if (active) {
+          setCurrentVersion(ver);
+          setRuntimeInfo(rt);
+        }
+      }
+    );
+    if (!isTauriRuntime()) return () => { active = false; };
+    const timer = window.setTimeout(() => {
+      if (active) {
+        void runUpdateCheck(true);
+      }
+    }, 4500);
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [runUpdateCheck]);
+
+  // Global cross-module shortcuts: Ctrl+K (AI Sessions search) and Ctrl+L (Quick Launch)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey) return;
+      const key = e.key.toLowerCase();
+      if (key === 'k') {
+        e.preventDefault();
+        setVaultMounted(true);
+        setLastVaultTab('sessions');
+        setPage('sessions');
+        window.setTimeout(() => {
+          const input = document.getElementById(
+            'sidebar-search'
+          ) as HTMLInputElement | null;
+          input?.focus();
+          input?.select();
+        }, 40);
+      } else if (key === 'l') {
+        e.preventDefault();
+        setVaultMounted(true);
+        setQuickLaunchOpen((prev) => !prev);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
+  // Sync window title when on Vault pages (Workbench manages its own title when visible)
+  useEffect(() => {
+    if (page === 'workbench') return;
+    const labelMap: Record<VaultTab, string> = {
+      sessions: 'AI 会话库',
+      skills: '技能管理',
+      mcp: 'MCP 管理',
+      accounts: '账号与额度',
+    };
+    const nextTitle = `${labelMap[page]} — 棱镜工坊 PrismStudio`;
+    document.title = nextTitle;
+    if (isTauriRuntime()) {
+      void getCurrentWindow()
+        .setTitle(nextTitle)
+        .catch(() => {});
+    }
+  }, [page]);
+
+  return (
+    <div className="h-screen w-screen flex overflow-hidden">
+      <UnifiedNavRail
+        page={page}
+        onPageChange={handlePageChange}
+        theme={theme}
+        onToggleTheme={handleToggleRailTheme}
+        onOpenQuickLaunch={handleOpenQuickLaunch}
+        hasUpdate={Boolean(availableUpdate)}
+        updateVersion={availableUpdate?.version ?? null}
+        onOpenUpdater={handleOpenUpdater}
+      />
+
+      <div className="flex-1 min-w-0 h-full relative overflow-hidden">
+        {/* Keep-Alive PrismStudio Workbench (default landing view) */}
+        <div
+          className={
+            page === 'workbench' ? 'h-full w-full flex flex-col' : 'hidden'
+          }
+        >
+          <PrismWorkbench
+            isVisible={page === 'workbench'}
+            theme={theme}
+            onChangeTheme={handleChangeTheme}
+            onSyncBootTheme={handleChangeTheme}
+            onOpenInVault={handleOpenInVault}
+            onActivateWorkbench={handleActivateWorkbench}
+          />
+        </div>
+
+        {/* Keep-Alive Context Vault Suite (lazy mounted on first visit / jump) */}
+        {vaultMounted && (
+          <div
+            className={
+              page !== 'workbench' ? 'h-full w-full flex flex-col' : 'hidden'
+            }
+          >
+            <VaultWorkspace
+              activePage={isVaultTab(page) ? page : lastVaultTab}
+              isVisible={page !== 'workbench'}
+              onNavigatePage={(tab) => handlePageChange(tab)}
+              onOpenInWorkbench={handleOpenInWorkbench}
+              quickLaunchOpen={quickLaunchOpen}
+              onSetQuickLaunchOpen={setQuickLaunchOpen}
+            />
+          </div>
+        )}
+      </div>
+
+      {/* Subtle floating banner when a newer GitHub Release is detected */}
+      {availableUpdate && !updaterOpen && !updateBannerDismissed && (
+        <div
+          role="status"
+          className="fixed bottom-10 right-6 z-[115] flex items-center gap-2.5 px-3.5 py-2 rounded-xl border shadow-xl text-xs"
+          style={{
+            backgroundColor: 'var(--dp-elevated)',
+            borderColor: 'var(--dp-border-strong)',
+            color: 'var(--dp-text)',
+          }}
+        >
+          <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse shrink-0" />
+          <span className="font-semibold">
+            发现新版本 v{availableUpdate.version}
+          </span>
+          <button
+            type="button"
+            onClick={() => setUpdaterOpen(true)}
+            className="px-2.5 py-1 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-[11px] font-semibold transition"
+          >
+            立即更新
+          </button>
+          <button
+            type="button"
+            onClick={() => setUpdateBannerDismissed(true)}
+            aria-label="稍后提醒"
+            className="px-1.5 py-0.5 rounded hover:bg-black/5 dark:hover:bg-white/10 opacity-70 hover:opacity-100"
+          >
+            ×
+          </button>
+        </div>
+      )}
+
+      <AppUpdaterModal
+        open={updaterOpen}
+        status={updaterStatus}
+        currentVersion={currentVersion}
+        isPortable={runtimeInfo.isPortable}
+        arch={runtimeInfo.arch}
+        availableUpdate={availableUpdate}
+        progress={updateProgress}
+        errorMessage={updateError}
+        onClose={() => setUpdaterOpen(false)}
+        onCheckNow={() => void runUpdateCheck(false)}
+        onInstallNow={() => void handleInstallUpdate()}
+      />
+
+      {/* Floating UI Zoom HUD */}
+      {uiZoomHud !== null && (
+        <div
+          className="fixed bottom-9 left-1/2 -translate-x-1/2 z-[120] flex items-center gap-2 px-3.5 py-1.5 rounded-full border shadow-xl text-xs font-semibold select-none"
+          style={{
+            backgroundColor: 'var(--dp-elevated)',
+            borderColor: 'var(--dp-border-strong)',
+            color: 'var(--dp-text)',
+          }}
+        >
+          <span>界面缩放 {Math.round(uiZoomHud * 100)}%</span>
+          {Math.round(uiZoomHud * 100) !== 100 && (
+            <button
+              type="button"
+              onClick={() => applyUiZoom(() => 1)}
+              className="px-1.5 py-0.5 rounded bg-blue-600 hover:bg-blue-700 text-white text-[10.5px] font-semibold transition"
+            >
+              重置 100%
+            </button>
+          )}
+        </div>
+      )}
+    </div>
+  );
+};

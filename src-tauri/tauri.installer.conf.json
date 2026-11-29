@@ -1,0 +1,25 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "PrismStudio",
+  "bundle": {
+    "createUpdaterArtifacts": true,
+    "targets": ["nsis"],
+    "publisher": "shu-huangjunjie",
+    "homepage": "https://github.com/shu-huangjunjie/prism-studio",
+    "shortDescription": "棱镜工坊 PrismStudio · 代码实验、科研文档与 AI 会话一体化工作台",
+    "windows": {
+      "webviewInstallMode": {
+        "type": "downloadBootstrapper",
+        "silent": true
+      },
+      "nsis": {
+        "installMode": "currentUser",
+        "languages": ["SimpChinese", "English"],
+        "displayLanguageSelector": true,
+        "installerIcon": "icons/icon.ico",
+        "startMenuFolder": "PrismStudio",
+        "compression": "lzma"
+      }
+    }
+  }
+}

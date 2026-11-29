@@ -1,0 +1,181 @@
+name: Release Windows x64 & ARM64
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v1.0.0; defaults to v<package.json version>)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-windows:
+    name: Build Windows ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: windows-latest
+            target: x86_64-pc-windows-msvc
+          - arch: arm64
+            runner: windows-11-arm
+            target: aarch64-pc-windows-msvc
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify release tag matches app version
+        shell: pwsh
+        run: |
+          $pkgVer = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          $tauriVer = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          if ($pkgVer -ne $tauriVer) {
+            throw "Version mismatch: package.json ($pkgVer) != src-tauri/tauri.conf.json ($tauriVer)"
+          }
+          if ("${{ github.ref_type }}" -eq "tag") {
+            $expectedTag = "v$pkgVer"
+            if ("${{ github.ref_name }}" -ne $expectedTag) {
+              throw "Git tag (${{ github.ref_name }}) must match version ($expectedTag). Run scripts/release-tag.ps1 to keep them in sync."
+            }
+          }
+          echo "APP_VERSION=$pkgVer" >> $env:GITHUB_ENV
+          $relTag = if ("${{ github.ref_type }}" -eq "tag") {
+            "${{ github.ref_name }}"
+          } elseif ("${{ inputs.tag }}") {
+            "${{ inputs.tag }}"
+          } else {
+            "v$pkgVer"
+          }
+          echo "RELEASE_TAG=$relTag" >> $env:GITHUB_ENV
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Rust stable (${{ matrix.target }})
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Rust dependencies
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+          key: ${{ matrix.arch }}
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Run frontend typecheck & unit tests
+        if: matrix.arch == 'x64'
+        run: |
+          npx tsc --noEmit
+          npm test -- --run
+
+      - name: Build & sign Windows ${{ matrix.arch }} NSIS installer
+        shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          if (-not $env:TAURI_SIGNING_PRIVATE_KEY) {
+            throw "Missing GitHub Actions secret TAURI_SIGNING_PRIVATE_KEY. Add it in Repository Settings -> Secrets and variables -> Actions."
+          }
+          powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build_installers.ps1 `
+            -Architecture ${{ matrix.arch }} `
+            -RepoSlug "${{ github.repository }}"
+
+      - name: Upload ${{ matrix.arch }} installer, signature & portable ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.arch }}
+          path: |
+            releases/installers/${{ env.APP_VERSION }}/PrismStudio-${{ env.APP_VERSION }}-Windows-${{ matrix.arch }}-setup.exe
+            releases/installers/${{ env.APP_VERSION }}/PrismStudio-${{ env.APP_VERSION }}-Windows-${{ matrix.arch }}-setup.exe.sig
+            releases/installers/${{ env.APP_VERSION }}/PrismStudio-${{ env.APP_VERSION }}-Windows-${{ matrix.arch }}-portable.zip
+          if-no-files-found: error
+
+  publish-release:
+    name: Merge latest.json & Publish GitHub Release
+    needs: build-windows
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Resolve version, tag & release notes
+        shell: bash
+        run: |
+          APP_VERSION=$(node -p "require('./package.json').version")
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            RELEASE_TAG="${{ github.ref_name }}"
+          elif [ -n "${{ inputs.tag }}" ]; then
+            RELEASE_TAG="${{ inputs.tag }}"
+          else
+            RELEASE_TAG="v${APP_VERSION}"
+          fi
+          PREV_TAG=$(git describe --tags --abbrev=0 --exclude="${RELEASE_TAG}" 2>/dev/null || true)
+          if [ -n "${PREV_TAG}" ]; then
+            NOTES=$(git log "${PREV_TAG}..HEAD" --pretty=format:"- %s" -n 20)
+          else
+            NOTES="PrismStudio ${RELEASE_TAG} — Windows x64 & ARM64 双架构安装包（支持应用内自动更新）"
+          fi
+          echo "APP_VERSION=${APP_VERSION}" >> "$GITHUB_ENV"
+          echo "RELEASE_TAG=${RELEASE_TAG}" >> "$GITHUB_ENV"
+          {
+            echo "RELEASE_NOTES<<EOF"
+            echo "${NOTES}"
+            echo "EOF"
+          } >> "$GITHUB_ENV"
+
+      - name: Download x64 & ARM64 artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate unified dual-arch latest.json & SHA256SUMS
+        run: |
+          node scripts/generate-latest-json.mjs \
+            --version "${APP_VERSION}" \
+            --tag "${RELEASE_TAG}" \
+            --repo "${{ github.repository }}" \
+            --notes "${RELEASE_NOTES}" \
+            --dir release-assets
+          cat release-assets/latest.json
+          cat "release-assets/SHA256SUMS-${APP_VERSION}.txt"
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            gh release upload "${RELEASE_TAG}" release-assets/* --clobber
+          else
+            gh release create "${RELEASE_TAG}" release-assets/* \
+              --title "PrismStudio ${RELEASE_TAG}" \
+              --generate-notes
+          fi

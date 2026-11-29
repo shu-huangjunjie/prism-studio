@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <title>棱镜工坊 PrismStudio · 代码实验、科研文档与 AI 会话一体化工作台</title>
+    <script>
+      try {
+        var saved = localStorage.getItem('ps_theme_cache') || localStorage.getItem('cv_theme_v2');
+        if (saved === 'dark') {
+          document.documentElement.classList.add('dark');
+          document.documentElement.setAttribute('data-theme', 'dark');
+        } else if (saved === 'sepia') {
+          document.documentElement.setAttribute('data-theme', 'sepia');
+        } else {
+          document.documentElement.setAttribute('data-theme', 'light');
+        }
+      } catch (_) {}
+    </script>
+  </head>
+  <body class="overflow-hidden select-none antialiased">
+    <div id="root" class="w-screen h-screen flex flex-col"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

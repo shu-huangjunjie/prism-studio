@@ -1,0 +1,41 @@
+[package]
+name = "prism-studio"
+version = "1.0.0"
+description = "棱镜工坊 PrismStudio · 融合 Context Vault 的多语言代码实验、科研文档与本地 AI 会话一体化工作台"
+edition = "2021"
+
+[lib]
+name = "prism_studio_lib"
+crate-type = ["lib"]
+
+[profile.dev]
+incremental = true
+debug = 1
+
+[build-dependencies]
+tauri-build = { version = "2.0", features = [] }
+
+[features]
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
+
+[dependencies]
+tauri = { version = "2.0", features = [] }
+tauri-plugin-shell = "2.0"
+tauri-plugin-process = "2.0"
+tauri-plugin-updater = "2.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["preserve_order"] }
+toml_edit = "0.25"
+rusqlite = { version = "0.31", features = ["bundled", "bundled-full"] }
+uuid = { version = "1.8", features = ["v4", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+sha2 = "0.10"
+zip = { version = "2.1", default-features = false, features = ["deflate"] }
+regex = "1.10"
+dirs = "5.0"
+encoding_rs = "0.8"
+thiserror = "1.0"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_IO", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging", "Win32_Networking_WinHttp"] }
