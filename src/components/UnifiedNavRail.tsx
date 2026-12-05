@@ -7,6 +7,7 @@ import {
   MessagesSquare,
   Moon,
   Plug,
+  Power,
   Puzzle,
   Rocket,
   Sun,
@@ -43,6 +44,9 @@ interface UnifiedNavRailProps {
   hasUpdate?: boolean;
   updateVersion?: string | null;
   onOpenUpdater?: () => void;
+  autoStartEnabled?: boolean;
+  autoStartBusy?: boolean;
+  onToggleAutoStart?: () => void;
 }
 
 const itemClass = (active: boolean) =>
@@ -61,6 +65,9 @@ export const UnifiedNavRail: React.FC<UnifiedNavRailProps> = ({
   hasUpdate = false,
   updateVersion = null,
   onOpenUpdater,
+  autoStartEnabled = false,
+  autoStartBusy = false,
+  onToggleAutoStart,
 }) => {
   const { locale, toggleLocale, t } = useI18n();
 
@@ -170,6 +177,46 @@ export const UnifiedNavRail: React.FC<UnifiedNavRailProps> = ({
         className="w-full px-1.5 pt-2 border-t flex flex-col items-center gap-1.5 flex-shrink-0"
         style={{ borderColor: 'var(--dp-border)' }}
       >
+        {onToggleAutoStart && (
+          <button
+            type="button"
+            disabled={autoStartBusy}
+            aria-pressed={autoStartEnabled}
+            onClick={onToggleAutoStart}
+            title={
+              autoStartEnabled
+                ? locale === 'zh'
+                  ? '开机自启动：已开启（每天登录 Windows 自动启动 PrismStudio · 点击关闭）'
+                  : 'Launch at Windows login: Enabled (click to disable)'
+                : locale === 'zh'
+                  ? '开机自启动：已关闭（点击开启，开机自动启动 PrismStudio）'
+                  : 'Launch at Windows login: Disabled (click to enable)'
+            }
+            aria-label={locale === 'zh' ? '开机自启动' : 'Auto-start at login'}
+            className={`relative w-[54px] h-[36px] rounded-xl flex flex-col items-center justify-center gap-0.5 text-[10px] font-medium transition-all duration-150 disabled:opacity-60 ${
+              autoStartEnabled
+                ? 'bg-emerald-500/12 dark:bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 ring-1 ring-inset ring-emerald-500/30 font-semibold'
+                : 'text-slate-500 dark:text-slate-400 hover:bg-slate-200/65 dark:hover:bg-white/[0.06] hover:text-slate-900 dark:hover:text-white'
+            }`}
+          >
+            {autoStartEnabled && (
+              <span
+                aria-hidden="true"
+                className="absolute top-1 right-1.5 w-1.5 h-1.5 rounded-full bg-emerald-500"
+              />
+            )}
+            <Power size={13} strokeWidth={autoStartEnabled ? 2.2 : 1.9} />
+            <span className="leading-none">
+              {autoStartEnabled
+                ? locale === 'zh'
+                  ? '已自启'
+                  : 'Auto On'
+                : locale === 'zh'
+                  ? '自启'
+                  : 'Auto'}
+            </span>
+          </button>
+        )}
         {onOpenUpdater && (
           <button
             type="button"

@@ -12,6 +12,10 @@ import {
 } from './components/AppUpdaterModal';
 import { UnifiedNavRail, type UnifiedAppPage } from './components/UnifiedNavRail';
 import {
+  getAutoStartStatus,
+  setAutoStartEnabled,
+} from './utils/autoStart';
+import {
   checkForAppUpdate,
   FALLBACK_APP_VERSION,
   formatUpdateError,
@@ -51,6 +55,28 @@ export const App: React.FC = () => {
   const [updateError, setUpdateError] = useState<string | null>(null);
   const [updateBannerDismissed, setUpdateBannerDismissed] =
     useState<boolean>(false);
+
+  // Windows auto-start state
+  const [autoStartEnabled, setAutoStartEnabledState] = useState<boolean>(false);
+  const [autoStartBusy, setAutoStartBusy] = useState<boolean>(false);
+  const [shellToast, setShellToast] = useState<{
+    kind: 'success' | 'error' | 'info';
+    text: string;
+  } | null>(null);
+  const shellToastTimerRef = useRef<number | null>(null);
+
+  const showShellToast = useCallback(
+    (kind: 'success' | 'error' | 'info', text: string) => {
+      setShellToast({ kind, text });
+      if (shellToastTimerRef.current !== null) {
+        window.clearTimeout(shellToastTimerRef.current);
+      }
+      shellToastTimerRef.current = window.setTimeout(() => {
+        setShellToast(null);
+      }, 3200);
+    },
+    []
+  );
 
   const [theme, setTheme] = useState<ThemeMode>(() => {
     const saved =
@@ -115,6 +141,9 @@ export const App: React.FC = () => {
     return () => {
       if (uiZoomHudTimerRef.current !== null) {
         window.clearTimeout(uiZoomHudTimerRef.current);
+      }
+      if (shellToastTimerRef.current !== null) {
+        window.clearTimeout(shellToastTimerRef.current);
       }
     };
   }, []);
@@ -305,6 +334,52 @@ export const App: React.FC = () => {
     }
   }, [availableUpdate]);
 
+  const handleToggleAutoStart = useCallback(async () => {
+    if (autoStartBusy) return;
+    setAutoStartBusy(true);
+    try {
+      const nextDesired = !autoStartEnabled;
+      const status = await setAutoStartEnabled(nextDesired);
+      setAutoStartEnabledState(status.enabled);
+      if (status.enabled) {
+        showShellToast(
+          'success',
+          status.isDevBuild
+            ? '已开启开机自启动（当前为开发版，建议安装正式版后开启）'
+            : '已开启 Windows 开机自启动，以后开机将自动启动 PrismStudio'
+        );
+      } else {
+        showShellToast('info', '已关闭 Windows 开机自启动');
+      }
+    } catch (err) {
+      showShellToast('error', `设置开机自启动失败：${String(err)}`);
+    } finally {
+      setAutoStartBusy(false);
+    }
+  }, [autoStartBusy, autoStartEnabled, showShellToast]);
+
+  const handleToggleAutoStartRef = useRef(handleToggleAutoStart);
+  handleToggleAutoStartRef.current = handleToggleAutoStart;
+
+  // Load initial Windows auto-start state & listen for Command Palette toggle
+  useEffect(() => {
+    let active = true;
+    void getAutoStartStatus()
+      .then((status) => {
+        if (active) setAutoStartEnabledState(status.enabled);
+      })
+      .catch(() => {});
+
+    const onCommandToggle = () => {
+      void handleToggleAutoStartRef.current();
+    };
+    window.addEventListener('prism://toggle-autostart', onCommandToggle);
+    return () => {
+      active = false;
+      window.removeEventListener('prism://toggle-autostart', onCommandToggle);
+    };
+  }, []);
+
   // Load local version/runtime info and run a quiet startup update check in desktop builds
   useEffect(() => {
     let active = true;
@@ -384,6 +459,9 @@ export const App: React.FC = () => {
         hasUpdate={Boolean(availableUpdate)}
         updateVersion={availableUpdate?.version ?? null}
         onOpenUpdater={handleOpenUpdater}
+        autoStartEnabled={autoStartEnabled}
+        autoStartBusy={autoStartBusy}
+        onToggleAutoStart={() => void handleToggleAutoStart()}
       />
 
       <div className="flex-1 min-w-0 h-full relative overflow-hidden">
@@ -468,6 +546,23 @@ export const App: React.FC = () => {
         onCheckNow={() => void runUpdateCheck(false)}
         onInstallNow={() => void handleInstallUpdate()}
       />
+
+      {/* Floating Auto-Start / Shell Status Toast */}
+      {shellToast && (
+        <div
+          role="status"
+          aria-live="polite"
+          className={`fixed bottom-10 left-1/2 -translate-x-1/2 z-[125] flex items-center gap-2 px-4 py-2 rounded-full border shadow-xl text-xs font-semibold select-none ${
+            shellToast.kind === 'error'
+              ? 'bg-rose-950/95 border-rose-500/50 text-rose-100'
+              : shellToast.kind === 'success'
+                ? 'bg-emerald-950/92 border-emerald-500/45 text-emerald-100'
+                : 'bg-slate-900/92 border-slate-700 text-slate-100'
+          }`}
+        >
+          <span>{shellToast.text}</span>
+        </div>
+      )}
 
       {/* Floating UI Zoom HUD */}
       {uiZoomHud !== null && (

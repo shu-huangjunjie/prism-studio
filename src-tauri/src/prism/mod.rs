@@ -1,4 +1,5 @@
 pub mod asset_server;
+pub mod autostart;
 pub mod bridge;
 pub mod commands;
 #[cfg(windows)]

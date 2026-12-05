@@ -484,6 +484,16 @@ const INITIAL_WORKSPACE_SCAN_BUDGET: usize = 20_000;
 const INITIAL_WORKSPACE_SCAN_MAX_DEPTH: usize = 8;
 
 #[tauri::command]
+pub fn get_auto_start_status() -> Result<super::autostart::AutoStartStatus, String> {
+    super::autostart::get_status()
+}
+
+#[tauri::command]
+pub fn set_auto_start_enabled(enabled: bool) -> Result<super::autostart::AutoStartStatus, String> {
+    super::autostart::set_enabled(enabled)
+}
+
+#[tauri::command]
 pub fn get_app_runtime_info(
     state: State<'_, AppState>,
 ) -> Result<super::portable_updater::AppRuntimeInfo, String> {

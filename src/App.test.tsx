@@ -91,4 +91,38 @@ describe('Unified PrismStudio + Context Vault Shell', () => {
     unsubWb();
     unsubVault();
   });
+
+  it('merges toolbar and workspace pills into a single top row and toggles auto-start cleanly', async () => {
+    const { container } = render(
+      <I18nProvider>
+        <App />
+      </I18nProvider>
+    );
+
+    // Single unified top bar hosts both workspace pills and right-side tools
+    const unifiedTopbar = container.querySelector('[data-unified-topbar="true"]');
+    expect(unifiedTopbar).toBeTruthy();
+    expect(
+      unifiedTopbar?.querySelectorAll('[data-workspace-pill]').length
+    ).toBeGreaterThanOrEqual(1);
+    expect(within(unifiedTopbar as HTMLElement).getByRole('button', { name: '新空间打开' })).toBeTruthy();
+    expect(within(unifiedTopbar as HTMLElement).getByRole('button', { name: '快速跳转文件或命令' })).toBeTruthy();
+
+    // Auto-start button toggles cleanly ON -> OFF with status toast
+    const nav = screen.getByRole('navigation');
+    const autoStartBtn = within(nav).getByRole('button', { name: /开机自启动|Auto-start/i });
+    expect(autoStartBtn.getAttribute('aria-pressed')).toBe('false');
+
+    fireEvent.click(autoStartBtn);
+    await waitFor(() => {
+      expect(autoStartBtn.getAttribute('aria-pressed')).toBe('true');
+    });
+    expect(screen.getByText(/已开启 Windows 开机自启动/)).toBeTruthy();
+
+    fireEvent.click(autoStartBtn);
+    await waitFor(() => {
+      expect(autoStartBtn.getAttribute('aria-pressed')).toBe('false');
+    });
+    expect(screen.getByText(/已关闭 Windows 开机自启动/)).toBeTruthy();
+  });
 });

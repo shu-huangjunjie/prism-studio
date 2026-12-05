@@ -248,6 +248,8 @@ pub fn run() {
             prism::commands::scan_workspace,
             prism::commands::watch_workspace_roots,
             prism::commands::get_app_runtime_info,
+            prism::commands::get_auto_start_status,
+            prism::commands::set_auto_start_enabled,
             prism::commands::install_portable_update,
             prism::commands::read_markdown_document,
             prism::commands::read_file_text_preview,

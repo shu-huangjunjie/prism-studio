@@ -44,7 +44,6 @@ import {
   type ScratchpadLanguage,
   WelcomeWorkbench,
 } from '@/components/WelcomeWorkbench';
-import { WorkspaceBar } from '@/components/WorkspaceBar';
 import type {
   AiSessionMarkdownPayload,
   ConsoleChunk,
@@ -2187,6 +2186,14 @@ export const PrismWorkbench: React.FC<PrismWorkbenchProps> = ({
         shortcut: 'Ctrl+0',
         action: resetFontSize,
       },
+      {
+        id: 'toggle-autostart',
+        category: '系统',
+        label: '切换 Windows 开机自启动（开启 / 关闭）',
+        action: () => {
+          window.dispatchEvent(new Event('prism://toggle-autostart'));
+        },
+      },
     ];
 
     workspaces.forEach((ws, idx) => {
@@ -2537,10 +2544,6 @@ export const PrismWorkbench: React.FC<PrismWorkbenchProps> = ({
           }));
         }}
         isPortable={isPortable}
-      />
-
-      {/* Multi-Workspace 0ms Switcher + Parallel Folder Mount Strip */}
-      <WorkspaceBar
         workspaces={workspaces}
         activeWorkspaceId={activeWorkspace.id}
         effectiveWorkingDir={effectiveWorkingDir}
@@ -2548,13 +2551,11 @@ export const PrismWorkbench: React.FC<PrismWorkbenchProps> = ({
         onSelectWorkspace={setActiveWorkspaceId}
         onCloseWorkspace={closeWorkspaceSession}
         onRenameWorkspace={renameWorkspaceSession}
-        onCreateWorkspaceFromFolder={() =>
-          void handlePickFolderInNewWorkspace()
-        }
         onCreateBlankWorkspace={createBlankWorkspace}
-        onAddParallelFolder={(wsId) => void handlePickParallelFolder(wsId)}
+        onAddParallelFolderToWorkspace={(wsId) =>
+          void handlePickParallelFolder(wsId)
+        }
         onRefreshWorkspace={(wsId) => void refreshWorkspaceTrees(wsId)}
-        onToggleConsole={() => setConsoleOpen((v) => !v)}
       />
 
       <div className="flex-1 flex min-h-0 overflow-hidden">
