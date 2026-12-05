@@ -1,6 +1,6 @@
 {
   "name": "prism-workbench",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "棱镜工坊 PrismStudio · 融合 Context Vault 的多语言代码实验、科研文档与本地 AI 会话/技能/MCP/账号一体化工作台",
   "private": true,
   "type": "module",
