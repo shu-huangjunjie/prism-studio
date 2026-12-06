@@ -114,8 +114,10 @@ export const SkillsManager: React.FC<SkillsManagerProps> = ({ onToast }) => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [groups, filter, query]);
   const selected = groups.find((g) => g.key === selectedKey) ?? null;
-  // Links are read through their target, so any entry of the skill shows its SKILL.md.
-  const previewPath = selected && (selected.original ?? selected.clients.claude ?? selected.clients.codex)?.path;
+  // Links and mirrors resolve to their original, so any client entry of the skill shows its SKILL.md.
+  const previewPath =
+    selected &&
+    (selected.original ?? selected.clients.claude ?? selected.clients.codex ?? selected.clients.antigravity)?.path;
 
   useEffect(() => {
     setConfirmDelete(false);
@@ -340,7 +342,7 @@ export const SkillsManager: React.FC<SkillsManagerProps> = ({ onToast }) => {
               <tbody>
                 {visibleGroups.length === 0 && (
                   <tr>
-                    <td colSpan={3} className="text-center text-slate-400 py-10">{query ? s.noMatch : s.empty}</td>
+                    <td colSpan={CLIENTS.length + 1} className="text-center text-slate-400 py-10">{query ? s.noMatch : s.empty}</td>
                   </tr>
                 )}
                 {visibleGroups.map((group) => (
@@ -417,11 +419,11 @@ export const SkillsManager: React.FC<SkillsManagerProps> = ({ onToast }) => {
               onCancel={() => setCreating(false)}
               onCreate={(target, name, description, mountTo) =>
                 run(async () => {
-                  const path = await api.createSkill(libraries, target, name, description, mountTo);
+                  await api.createSkill(libraries, target, name, description, mountTo);
                   onToast('success', interpolate(s.toastCreated, { name }));
                   await refresh();
                   setCreating(false);
-                  setSelectedKey(pathKey(path));
+                  setSelectedKey(name.toLowerCase());
                 })
               }
             />
@@ -430,7 +432,8 @@ export const SkillsManager: React.FC<SkillsManagerProps> = ({ onToast }) => {
           ) : (
             (() => {
               const plan = deletePlan(selected);
-              const info = selected.original ?? selected.clients.claude ?? selected.clients.codex;
+              const info =
+                selected.original ?? selected.clients.claude ?? selected.clients.codex ?? selected.clients.antigravity;
               const folder = selected.sources[0]?.path;
               return (
                 <div className="flex flex-col gap-3">
@@ -505,8 +508,9 @@ export const SkillsManager: React.FC<SkillsManagerProps> = ({ onToast }) => {
                       onClick={() =>
                         folder &&
                         run(async () => {
-                          if (selected.hasSkillFile && previewPath) {
-                            await api.openInPrismStudio(previewPath, 'file', undefined, folder);
+                          if (selected.hasSkillFile) {
+                            const skillMdPath = `${folder.replace(/[\\/]+$/, '')}\\SKILL.md`;
+                            await api.openInPrismStudio(skillMdPath, 'file', undefined, folder);
                           } else {
                             await api.openInPrismStudio(folder, 'new-workspace');
                           }

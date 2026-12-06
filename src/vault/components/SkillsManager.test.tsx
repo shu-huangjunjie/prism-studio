@@ -19,6 +19,7 @@ vi.mock('../api/client', () => ({
     pickFolderPath: vi.fn(),
     openFolder: vi.fn(),
     openVSCode: vi.fn(),
+    openInPrismStudio: vi.fn(),
   },
   errorMessage: (e: unknown) => String(e),
 }));
@@ -72,6 +73,7 @@ beforeEach(() => {
   vi.mocked(api.deleteSkill).mockResolvedValue('link_removed');
   vi.mocked(api.createSkill).mockResolvedValue(`${LIB}\\new-skill`);
   vi.mocked(api.setSkillEnabled).mockResolvedValue('moved');
+  vi.mocked(api.openInPrismStudio).mockResolvedValue('ok');
 });
 
 afterEach(cleanup);
@@ -99,7 +101,7 @@ test('a skill whose clients link to different copies is still one row, naming bo
   expect(switchState('Claude nature-x')).toBe('true');
   expect(switchState('Codex nature-x')).toBe('true');
   await user.click(grid().getByText('nature-x'));
-  expect(screen.getByText(/two different copies of the files/)).toBeTruthy();
+  expect(screen.getByText(/different copies of the files/)).toBeTruthy();
 });
 
 test('lists every skill once with a switch per client and previews SKILL.md', async () => {
@@ -267,4 +269,24 @@ test('enable all turns on every listed skill that is off in that client, and fol
   await user.click(screen.getByRole('button', { name: 'Enable all in Antigravity' }));
   await waitFor(() => expect(api.mountSkill).toHaveBeenCalledTimes(1));
   expect(api.mountSkill).toHaveBeenCalledWith([LIB], `${LIB}\\word-prefs`, 'antigravity');
+});
+
+test('Antigravity-only linked skills preview SKILL.md and open SKILL.md in PrismStudio', async () => {
+  const user = userEvent.setup();
+  const AGY = 'C:\\Users\\Demo\\.gemini\\config\\skills';
+  const EXT = 'C:\\Users\\Demo\\external-skills\\agy-only';
+  vi.mocked(api.listSkills).mockImplementation(async () => [
+    { kind: 'claude', root: CLAUDE, exists: true, skills: [] },
+    { kind: 'codex', root: CODEX, exists: true, skills: [] },
+    { kind: 'antigravity', root: AGY, exists: true, skills: [skill(AGY, 'agy-only', { link_target: EXT })] },
+  ]);
+  renderManager();
+  await user.click(await screen.findByText('agy-only', { selector: 'span' }));
+  expect(await screen.findByText(/body text/)).toBeTruthy();
+  expect(api.readSkillFile).toHaveBeenCalledWith([LIB], `${AGY}\\agy-only`);
+
+  await user.click(screen.getByRole('button', { name: 'Open in PrismStudio' }));
+  await waitFor(() =>
+    expect(api.openInPrismStudio).toHaveBeenCalledWith(`${EXT}\\SKILL.md`, 'file', undefined, EXT)
+  );
 });

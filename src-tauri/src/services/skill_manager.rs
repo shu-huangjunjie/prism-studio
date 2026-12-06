@@ -1,17 +1,20 @@
-//! Claude / Codex / Antigravity 技能管理：列出、查看、新建、停用、挂载（目录联接）与删除技能。
+//! Claude / Codex / Antigravity 技能管理：列出、查看、新建、停用、挂载与删除技能。
 //!
 //! 技能是一个含 `SKILL.md` 的文件夹。客户端从各自的技能目录加载：
 //! Claude 为 `~/.claude/skills`，Codex 为 `~/.codex/skills`（其中 `.system` 为内置技能，只读），
 //! Antigravity 为 `~/.gemini/config/skills`（内置技能在 `~/.gemini/antigravity/builtin/skills`，只读）。
 //! 停用的技能移到同级的 `skills-disabled` 目录，客户端不再加载，随时可以移回。
-//! 技能库是用户自选的文件夹，库中的技能以目录联接挂载到客户端技能目录，文件只保存一份。
+//! 技能库是用户自选的文件夹：挂载到 Claude / Codex 时使用目录联接（NTFS Junction），
+//! 挂载或同步到 Antigravity 时使用真实目录 + 文件硬链接镜像（跨卷自动回退复制）并写入
+//! `.prism-skill-link.json` 标记，因为 Antigravity 的目录扫描在 Windows 上会跳过 NTFS 目录联接。
 //!
-//! 所有写操作都只接受位于上述目录正下方的技能文件夹；删除联接只移除联接本身，
-//! 删除真实文件夹则移入回收站，绝不递归删除联接指向的目标。
+//! 所有写操作都只接受位于上述目录正下方的技能文件夹；删除联接或受管镜像只移除当前客户端条目，
+//! 删除真实原件则移入回收站，绝不递归删除联接或镜像指向的原件。
 
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -19,10 +22,21 @@ use serde::{Deserialize, Serialize};
 const SKILL_FILE: &str = "SKILL.md";
 const DISABLED_DIR: &str = "skills-disabled";
 const CODEX_SYSTEM_DIR: &str = ".system";
-/// 统计技能大小时最多遍历的文件数，避免误把大目录当技能时卡住界面。
+const MIRROR_MARKER_FILE: &str = ".prism-skill-link.json";
+const MIRROR_MARKER_VERSION: u32 = 1;
+/// 统计技能大小或同步镜像时最多遍历的文件数，避免误把大目录当技能时卡住界面。
 const MAX_SCAN_FILES: usize = 5000;
 /// 预览 SKILL.md 的最大字节数。
 const MAX_PREVIEW_BYTES: u64 = 512 * 1024;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SkillMirrorMarker {
+    version: u32,
+    source: String,
+    mode: String,
+    #[serde(default)]
+    source_fingerprint: String,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -49,6 +63,12 @@ impl SkillClient {
             SkillClient::Codex => SkillLocationKind::Codex,
             SkillClient::Antigravity => SkillLocationKind::Antigravity,
         }
+    }
+
+    /// Antigravity（Go `os.ReadDir` / `DirEntry.IsDir()`）会跳过目录联接与目录符号链接，
+    /// 因此对其采用「真实目录 + NTFS 文件硬链接（跨卷回退复制）」镜像方式。
+    fn uses_managed_mirror(self) -> bool {
+        matches!(self, SkillClient::Antigravity)
     }
 }
 
@@ -179,12 +199,16 @@ impl SkillManager {
     }
 
     pub fn list(&self) -> Vec<SkillLocation> {
-        // 先收集客户端技能目录中的联接，用于标注技能库中的技能挂载到了哪里。
+        // 先收集客户端技能目录中的联接/镜像，用于标注技能库中的技能挂载到了哪里。
         let mut mounts: HashMap<String, Vec<SkillClient>> = HashMap::new();
         let mut locations = Vec::new();
         for client in CLIENTS {
             let root = self.client_root(client);
             let disabled = self.disabled_root(client);
+            if client.uses_managed_mirror() {
+                // 自动将历史遗留的目录联接迁移为真实镜像目录，并在原件变化时自动重同步。
+                sync_mirror_root(&root);
+            }
             let mut skills = scan_dir(&root, true, false);
             skills.extend(scan_dir(&disabled, false, false));
             if let Some(system) = self.system_root(client) {
@@ -305,6 +329,9 @@ impl SkillManager {
             return Err("客户端自带的内置技能为只读，不能停用".into());
         }
         if placement.enabled == enabled {
+            if enabled && client.uses_managed_mirror() {
+                ensure_mirror_ready(&source)?;
+            }
             return Ok(source);
         }
         let target_root = if enabled { self.client_root(client) } else { self.disabled_root(client) };
@@ -314,20 +341,29 @@ impl SkillManager {
         if fs::symlink_metadata(&target).is_ok() {
             return Err(format!("目标位置已有同名技能：{}", target.display()));
         }
-        // 同一卷内重命名：联接只移动联接本身，不触及目标。
+        let was_link_or_mirror = is_reparse_point(&source) || is_managed_mirror(&source);
+        // 同一卷内重命名：联接只移动联接本身，受管镜像只移动镜像目录，均不触及原件。
         fs::rename(&source, &target).map_err(|e| format!("移动技能失败：{}", e))?;
+        if enabled && client.uses_managed_mirror() {
+            ensure_mirror_ready(&target)?;
+        }
+        if !was_link_or_mirror {
+            // 原件在 skills 与 skills-disabled 之间移动后，同步更新指向它的其他客户端联接与镜像，
+            // 避免停用一个客户端导致其他客户端的技能链接失效。
+            self.retarget_dependents(&source, &target);
+        }
         Ok(target)
     }
 
-    /// 把技能库中的技能以目录联接挂载到客户端技能目录。
+    /// 把技能库中的技能挂载到客户端技能目录（Antigravity 使用真实硬链接镜像，其他客户端使用目录联接）。
     pub fn mount(&self, path: &str, client: SkillClient) -> Result<PathBuf, String> {
         let source = PathBuf::from(crate::util::normalize_windows_path(path));
         let placement = self.placement(&source)?;
         if placement.kind != SkillLocationKind::Library {
             return Err("只能挂载技能库中的技能".into());
         }
-        if is_reparse_point(&source) {
-            return Err("该技能本身是一个联接，请挂载它指向的原始文件夹".into());
+        if is_reparse_point(&source) || is_managed_mirror(&source) {
+            return Err("该技能本身是一个联接或镜像，请挂载它指向的原始文件夹".into());
         }
         if !source.join(SKILL_FILE).is_file() {
             return Err(format!("该文件夹没有 {}，不是有效技能", SKILL_FILE));
@@ -341,12 +377,12 @@ impl SkillManager {
         }
         fs::create_dir_all(&root).map_err(|e| format!("无法创建技能目录 {}：{}", root.display(), e))?;
         let link = root.join(&name);
-        create_junction(&link, &source)?;
+        create_client_link(client, &link, &source)?;
         Ok(link)
     }
 
-    /// 把一个客户端里的技能同步到另一个客户端：在对方技能目录建目录联接，指向同一原件
-    /// （本身是联接时指向它的目标），文件只保存一份。
+    /// 把一个客户端里的技能同步到另一个客户端：指向同一原件（本身是联接或镜像时指向原件）。
+    /// Claude / Codex 建目录联接；Antigravity 建真实目录 + 文件硬链接镜像（跨卷自动复制）。
     pub fn link_to_client(&self, path: &str, client: SkillClient) -> Result<PathBuf, String> {
         let (real, placement) = self.locate(path)?;
         let source_client = placement.kind.client().ok_or("技能库中的技能请用挂载")?;
@@ -368,11 +404,11 @@ impl SkillManager {
         }
         fs::create_dir_all(&root).map_err(|e| format!("无法创建技能目录 {}：{}", root.display(), e))?;
         let link = root.join(&name);
-        create_junction(&link, &real)?;
+        create_client_link(client, &link, &real)?;
         Ok(link)
     }
 
-    /// 删除技能：联接只移除联接本身；真实文件夹移入回收站。
+    /// 删除技能：联接或受管镜像只移除当前客户端副本；真实原件移入回收站。
     pub fn delete(&self, path: &str) -> Result<SkillDeleteOutcome, String> {
         let target = PathBuf::from(crate::util::normalize_windows_path(path));
         let placement = self.placement(&target)?;
@@ -383,16 +419,18 @@ impl SkillManager {
             remove_link(&target)?;
             return Ok(SkillDeleteOutcome::LinkRemoved);
         }
-        // 其他客户端的联接指向这个文件夹时，删除会让那边的技能失效。
+        if is_managed_mirror(&target) {
+            remove_mirror_dir(&target)?;
+            return Ok(SkillDeleteOutcome::LinkRemoved);
+        }
+        // 其他客户端的联接或受管镜像指向这个文件夹时，删除会让那边的技能失效。
         let key = path_key(&target);
         for client in CLIENTS {
             for root in [self.client_root(client), self.disabled_root(client)] {
                 let Ok(entries) = fs::read_dir(&root) else { continue };
                 for entry in entries.flatten() {
                     let link = entry.path();
-                    if is_reparse_point(&link)
-                        && fs::read_link(&link).is_ok_and(|t| path_key(&t) == key)
-                    {
+                    if read_skill_link_target(&link).is_some_and(|t| path_key(Path::new(&t)) == key) {
                         return Err(format!("{} 链接着这个技能，请先取消同步或挂载", link.display()));
                     }
                 }
@@ -402,7 +440,7 @@ impl SkillManager {
         Ok(SkillDeleteOutcome::Recycled)
     }
 
-    /// 校验并解析一个技能路径，返回可读取内容的实际目录（联接取目标）。
+    /// 校验并解析一个技能路径，返回可读取内容的实际目录（联接或受管镜像取原件目标）。
     fn locate(&self, path: &str) -> Result<(PathBuf, Placement), String> {
         let dir = PathBuf::from(crate::util::normalize_windows_path(path));
         let placement = self.placement(&dir)?;
@@ -410,10 +448,44 @@ impl SkillManager {
             fs::read_link(&dir)
                 .map(|t| PathBuf::from(strip_verbatim(&t)))
                 .map_err(|e| format!("无法读取联接目标：{}", e))?
+        } else if let Some(marker) = read_mirror_marker(&dir) {
+            PathBuf::from(strip_verbatim(Path::new(&marker.source)))
         } else {
             dir
         };
         Ok((real, placement))
+    }
+
+    /// 当原件文件夹从 `old_source` 移动到 `new_source`（例如停用或重新启用原件所在客户端）时，
+    /// 更新所有指向 `old_source` 的联接与镜像标记，防止其他客户端断链。
+    fn retarget_dependents(&self, old_source: &Path, new_source: &Path) {
+        let old_key = path_key(old_source);
+        let new_key = path_key(new_source);
+        for client in CLIENTS {
+            for root in [self.client_root(client), self.disabled_root(client)] {
+                let Ok(entries) = fs::read_dir(&root) else { continue };
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path_key(&path) == new_key {
+                        continue;
+                    }
+                    if is_reparse_point(&path) {
+                        if fs::read_link(&path).is_ok_and(|t| path_key(&t) == old_key) {
+                            if remove_link(&path).is_ok() {
+                                if create_junction(&path, new_source).is_err() {
+                                    let _ = create_junction(&path, old_source);
+                                }
+                            }
+                        }
+                    } else if let Some(mut marker) = read_mirror_marker(&path) {
+                        if path_key(Path::new(&marker.source)) == old_key {
+                            marker.source = display(new_source);
+                            let _ = write_mirror_marker(&path, &marker);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// 技能文件夹必须直接位于受管目录之下，防止误操作其他位置。
@@ -455,8 +527,14 @@ fn scan_dir(root: &Path, enabled: bool, system: bool) -> Vec<SkillEntry> {
         if name.starts_with('.') {
             continue;
         }
-        let link = is_reparse_point(&path);
-        let link_target = if link { fs::read_link(&path).ok().map(|t| strip_verbatim(&t)) } else { None };
+        let reparse = is_reparse_point(&path);
+        let mirror_marker = if !reparse { read_mirror_marker(&path) } else { None };
+        let link = reparse || mirror_marker.is_some();
+        let link_target = if reparse {
+            fs::read_link(&path).ok().map(|t| strip_verbatim(&t))
+        } else {
+            mirror_marker.as_ref().map(|m| strip_verbatim(Path::new(&m.source)))
+        };
         let real = link_target.as_ref().map(PathBuf::from).unwrap_or_else(|| path.clone());
         if !link && !path.is_dir() {
             continue;
@@ -691,6 +769,297 @@ fn remove_link(link: &Path) -> Result<(), String> {
     fs::remove_dir(link)
         .or_else(|_| fs::remove_file(link))
         .map_err(|e| format!("移除联接失败：{}", e))
+}
+
+fn read_mirror_marker(dir: &Path) -> Option<SkillMirrorMarker> {
+    if is_reparse_point(dir) {
+        return None;
+    }
+    let marker_path = dir.join(MIRROR_MARKER_FILE);
+    if !marker_path.is_file() {
+        return None;
+    }
+    let raw = fs::read_to_string(&marker_path).ok()?;
+    let marker: SkillMirrorMarker = serde_json::from_str(&raw).ok()?;
+    if marker.source.trim().is_empty() {
+        return None;
+    }
+    Some(marker)
+}
+
+fn write_mirror_marker(dir: &Path, marker: &SkillMirrorMarker) -> Result<(), String> {
+    let json = serde_json::to_string_pretty(marker).map_err(|e| format!("序列化镜像标记失败：{}", e))?;
+    fs::write(dir.join(MIRROR_MARKER_FILE), json).map_err(|e| format!("写入镜像标记失败：{}", e))
+}
+
+fn is_managed_mirror(dir: &Path) -> bool {
+    read_mirror_marker(dir).is_some()
+}
+
+fn read_skill_link_target(dir: &Path) -> Option<String> {
+    if is_reparse_point(dir) {
+        fs::read_link(dir).ok().map(|t| strip_verbatim(&t))
+    } else {
+        read_mirror_marker(dir).map(|m| strip_verbatim(Path::new(&m.source)))
+    }
+}
+
+/// 计算目录树轻量指纹（相对路径 + 文件大小 + 修改时间），用于检测原件是否变更。
+fn dir_fingerprint(root: &Path) -> Result<String, String> {
+    let mut stack = vec![(root.to_path_buf(), String::new())];
+    let mut records: Vec<(String, u8, u64, u128)> = Vec::new();
+    let mut file_count = 0usize;
+    let mut dir_count = 0usize;
+    let mut total_bytes = 0u64;
+
+    while let Some((dir, prefix)) = stack.pop() {
+        let entries = fs::read_dir(&dir).map_err(|e| format!("读取目录失败 {}：{}", dir.display(), e))?;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name == MIRROR_MARKER_FILE {
+                continue;
+            }
+            if is_reparse_point(&path) {
+                continue;
+            }
+            let Ok(meta) = fs::symlink_metadata(&path) else { continue };
+            let rel = if prefix.is_empty() {
+                name
+            } else {
+                format!("{}/{}", prefix, name)
+            };
+            if meta.is_dir() {
+                dir_count += 1;
+                records.push((rel.clone(), 1, 0, 0));
+                stack.push((path, rel));
+            } else if meta.is_file() {
+                file_count += 1;
+                let len = meta.len();
+                total_bytes = total_bytes.saturating_add(len);
+                let mtime = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                records.push((rel, 0, len, mtime));
+                if file_count >= MAX_SCAN_FILES {
+                    break;
+                }
+            }
+        }
+        if file_count >= MAX_SCAN_FILES {
+            break;
+        }
+    }
+
+    records.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut hash: u64 = 0xcbf29ce484222325;
+    let mix = |h: &mut u64, bytes: &[u8]| {
+        for &b in bytes {
+            *h ^= u64::from(b);
+            *h = h.wrapping_mul(0x100000001b3);
+        }
+    };
+    for (rel, kind, len, mtime) in records {
+        mix(&mut hash, rel.as_bytes());
+        mix(&mut hash, &[kind]);
+        mix(&mut hash, &len.to_le_bytes());
+        mix(&mut hash, &mtime.to_le_bytes());
+    }
+    Ok(format!("v1:{}:{}:{}:{:016x}", file_count, dir_count, total_bytes, hash))
+}
+
+/// 在 `dst` 构建 `src` 的真实目录镜像：同卷优先用文件硬链接（不占额外空间），跨卷或只读文件自动回退复制。
+fn build_mirror_tree(dst: &Path, src: &Path) -> Result<SkillMirrorMarker, String> {
+    fs::create_dir_all(dst).map_err(|e| format!("创建镜像目录失败 {}：{}", dst.display(), e))?;
+    let mut stack = vec![(src.to_path_buf(), dst.to_path_buf())];
+    let mut file_count = 0usize;
+    let mut used_hardlink = false;
+    let mut used_copy = false;
+
+    while let Some((cur_src, cur_dst)) = stack.pop() {
+        let entries = fs::read_dir(&cur_src)
+            .map_err(|e| format!("读取原技能目录失败 {}：{}", cur_src.display(), e))?;
+        for entry in entries.flatten() {
+            let src_path = entry.path();
+            let name = entry.file_name();
+            if name == MIRROR_MARKER_FILE {
+                continue;
+            }
+            if is_reparse_point(&src_path) {
+                continue;
+            }
+            let Ok(meta) = fs::symlink_metadata(&src_path) else { continue };
+            let dst_path = cur_dst.join(&name);
+            if meta.is_dir() {
+                fs::create_dir_all(&dst_path)
+                    .map_err(|e| format!("创建镜像子目录失败 {}：{}", dst_path.display(), e))?;
+                stack.push((src_path, dst_path));
+            } else if meta.is_file() {
+                file_count += 1;
+                if file_count > MAX_SCAN_FILES {
+                    return Err(format!("技能文件数超过上限（{} 个），已中止镜像同步", MAX_SCAN_FILES));
+                }
+                let readonly = meta.permissions().readonly();
+                if !readonly && fs::hard_link(&src_path, &dst_path).is_ok() {
+                    used_hardlink = true;
+                } else {
+                    fs::copy(&src_path, &dst_path)
+                        .map_err(|e| format!("复制技能文件失败 {}：{}", src_path.display(), e))?;
+                    if readonly {
+                        if let Ok(mut perms) = fs::metadata(&dst_path).map(|m| m.permissions()) {
+                            perms.set_readonly(false);
+                            let _ = fs::set_permissions(&dst_path, perms);
+                        }
+                    }
+                    used_copy = true;
+                }
+            }
+        }
+    }
+
+    let mode = match (used_hardlink, used_copy) {
+        (true, false) | (false, false) => "hardlink",
+        (false, true) => "copy",
+        (true, true) => "mixed",
+    };
+    let marker = SkillMirrorMarker {
+        version: MIRROR_MARKER_VERSION,
+        source: display(src),
+        mode: mode.to_string(),
+        source_fingerprint: dir_fingerprint(src)?,
+    };
+    write_mirror_marker(dst, &marker)?;
+    Ok(marker)
+}
+
+/// 安全移除受管镜像目录，绝不跟随内部可能存在的嵌套联接，也不影响原件文件。
+fn remove_mirror_dir(dir: &Path) -> Result<(), String> {
+    if !is_managed_mirror(dir) {
+        return Err(format!("不是受管技能镜像，拒绝按镜像移除：{}", dir.display()));
+    }
+    remove_dir_without_following_reparse(dir)
+}
+
+fn remove_dir_without_following_reparse(dir: &Path) -> Result<(), String> {
+    if is_reparse_point(dir) {
+        return remove_link(dir);
+    }
+    let entries = fs::read_dir(dir).map_err(|e| format!("读取镜像目录失败 {}：{}", dir.display(), e))?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if is_reparse_point(&path) {
+            remove_link(&path)?;
+        } else if let Ok(meta) = fs::symlink_metadata(&path) {
+            if meta.is_dir() {
+                remove_dir_without_following_reparse(&path)?;
+            } else {
+                fs::remove_file(&path).map_err(|e| format!("移除镜像文件失败 {}：{}", path.display(), e))?;
+            }
+        }
+    }
+    fs::remove_dir(dir).map_err(|e| format!("移除镜像目录失败 {}：{}", dir.display(), e))
+}
+
+fn create_mirror_atomically(dst: &Path, src: &Path) -> Result<(), String> {
+    let parent = dst
+        .parent()
+        .ok_or_else(|| format!("无效的目标技能路径：{}", dst.display()))?;
+    let tmp = parent.join(format!(".prism-tmp-{}", uuid::Uuid::new_v4()));
+    if let Err(err) = build_mirror_tree(&tmp, src) {
+        let _ = remove_dir_without_following_reparse(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp, dst) {
+        let _ = remove_dir_without_following_reparse(&tmp);
+        return Err(format!("写入技能镜像失败：{}", err));
+    }
+    Ok(())
+}
+
+/// 将已有的目录联接或旧镜像原子替换为指向 `src` 的最新镜像。
+fn replace_mirror_atomically(dst: &Path, src: &Path) -> Result<(), String> {
+    let parent = dst
+        .parent()
+        .ok_or_else(|| format!("无效的目标技能路径：{}", dst.display()))?;
+    let tmp = parent.join(format!(".prism-tmp-{}", uuid::Uuid::new_v4()));
+    if let Err(err) = build_mirror_tree(&tmp, src) {
+        let _ = remove_dir_without_following_reparse(&tmp);
+        return Err(err);
+    }
+    if is_reparse_point(dst) {
+        if let Err(err) = remove_link(dst) {
+            let _ = remove_dir_without_following_reparse(&tmp);
+            return Err(err);
+        }
+        if let Err(err) = fs::rename(&tmp, dst) {
+            let _ = create_junction(dst, src);
+            let _ = remove_dir_without_following_reparse(&tmp);
+            return Err(format!("迁移目录联接为镜像失败：{}", err));
+        }
+        Ok(())
+    } else if is_managed_mirror(dst) {
+        let bak = parent.join(format!(".prism-bak-{}", uuid::Uuid::new_v4()));
+        if let Err(err) = fs::rename(dst, &bak) {
+            let _ = remove_dir_without_following_reparse(&tmp);
+            return Err(format!("替换旧技能镜像失败：{}", err));
+        }
+        if let Err(err) = fs::rename(&tmp, dst) {
+            let _ = fs::rename(&bak, dst);
+            let _ = remove_dir_without_following_reparse(&tmp);
+            return Err(format!("写入新技能镜像失败：{}", err));
+        }
+        let _ = remove_dir_without_following_reparse(&bak);
+        Ok(())
+    } else {
+        let _ = remove_dir_without_following_reparse(&tmp);
+        Err(format!("目标既不是目录联接也不是受管镜像，拒绝覆盖：{}", dst.display()))
+    }
+}
+
+fn ensure_mirror_ready(path: &Path) -> Result<(), String> {
+    if is_reparse_point(path) {
+        if let Ok(target) = fs::read_link(path) {
+            let real = PathBuf::from(strip_verbatim(&target));
+            if real.is_dir() {
+                replace_mirror_atomically(path, &real)?;
+            }
+        }
+        return Ok(());
+    }
+    if let Some(marker) = read_mirror_marker(path) {
+        let real = PathBuf::from(strip_verbatim(Path::new(&marker.source)));
+        if real.is_dir() {
+            if let Ok(fp) = dir_fingerprint(&real) {
+                if fp != marker.source_fingerprint {
+                    replace_mirror_atomically(path, &real)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 扫描使用镜像模式的客户端技能根目录：自动迁移历史联接，并在原件更新时同步镜像。
+fn sync_mirror_root(root: &Path) {
+    let Ok(entries) = fs::read_dir(root) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') {
+            continue;
+        }
+        let _ = ensure_mirror_ready(&entry.path());
+    }
+}
+
+fn create_client_link(client: SkillClient, link: &Path, target: &Path) -> Result<(), String> {
+    if client.uses_managed_mirror() {
+        create_mirror_atomically(link, target)
+    } else {
+        create_junction(link, target)
+    }
 }
 
 /// 通过 PowerShell 执行；路径经环境变量传入，不会成为脚本的一部分。
@@ -942,6 +1311,9 @@ description: L
         let m = manager(&t, &[]);
         let link = m.link_to_client(&source.to_string_lossy(), SkillClient::Antigravity).unwrap();
         assert!(link.starts_with(t.0.join("gemini/config/skills")));
+        assert!(!is_reparse_point(&link), "Antigravity must receive a real directory mirror, not a junction");
+        assert!(is_managed_mirror(&link));
+        assert!(link.join(SKILL_FILE).is_file());
 
         let locations = m.list();
         let agy = &locations[2];
@@ -956,6 +1328,127 @@ description: L
         assert!(m.link_to_client(&builtin.to_string_lossy(), SkillClient::Claude).is_err());
         let disabled = m.set_enabled(&link.to_string_lossy(), false).unwrap();
         assert!(disabled.starts_with(t.0.join("gemini/config/skills-disabled")));
+        assert!(is_managed_mirror(&disabled));
         assert!(m.create("antigravity", "fresh", "Use when testing").unwrap().starts_with(t.0.join("gemini/config/skills")));
+    }
+
+    #[test]
+    fn antigravity_mirror_migrates_legacy_junction_and_syncs_source_updates() {
+        let t = TempDir::new();
+        let source = skill(
+            &t.0.join("codex/skills"),
+            "legacy-skill",
+            "---\nname: legacy-skill\ndescription: v1\n---\n\nbody v1\n",
+        );
+        fs::create_dir_all(source.join("scripts")).unwrap();
+        fs::write(source.join("scripts/run.py"), "print('v1')\n").unwrap();
+
+        let agy_root = t.0.join("gemini/config/skills");
+        fs::create_dir_all(&agy_root).unwrap();
+        let agy_entry = agy_root.join("legacy-skill");
+        create_junction(&agy_entry, &source).unwrap();
+        assert!(is_reparse_point(&agy_entry));
+
+        let m = manager(&t, &[]);
+        let locations = m.list();
+        // list() 自动将 Antigravity 下的历史目录联接迁移为真实硬链接镜像。
+        assert!(!is_reparse_point(&agy_entry));
+        assert!(is_managed_mirror(&agy_entry));
+        assert!(agy_entry.join(SKILL_FILE).is_file());
+        assert_eq!(fs::read_to_string(agy_entry.join("scripts/run.py")).unwrap(), "print('v1')\n");
+        let agy_skill = locations[2].skills.iter().find(|s| s.folder_name == "legacy-skill").unwrap();
+        assert_eq!(agy_skill.link_target.as_deref().map(|p| path_key(Path::new(p))), Some(path_key(&source)));
+        assert!(!agy_skill.link_broken);
+        assert_eq!(agy_skill.shared_with, vec![SkillClient::Codex]);
+
+        // 模拟编辑器原子替换原件 SKILL.md 并新增脚本文件，list() 自动重同步镜像。
+        let temp_skill = source.join("SKILL.md.tmp");
+        fs::write(&temp_skill, "---\nname: legacy-skill\ndescription: v2\n---\n\nbody v2\n").unwrap();
+        fs::remove_file(source.join(SKILL_FILE)).unwrap();
+        fs::rename(&temp_skill, source.join(SKILL_FILE)).unwrap();
+        fs::write(source.join("scripts/extra.py"), "print('extra')\n").unwrap();
+
+        let locations2 = m.list();
+        let agy_skill2 = locations2[2].skills.iter().find(|s| s.folder_name == "legacy-skill").unwrap();
+        assert_eq!(agy_skill2.description.as_deref(), Some("v2"));
+        assert!(fs::read_to_string(agy_entry.join(SKILL_FILE)).unwrap().contains("body v2"));
+        assert_eq!(fs::read_to_string(agy_entry.join("scripts/extra.py")).unwrap(), "print('extra')\n");
+
+        // 有镜像指向原件时，禁止直接删除原件；移除镜像后原件完整保留。
+        assert!(m.delete(&source.to_string_lossy()).is_err());
+        assert_eq!(m.delete(&agy_entry.to_string_lossy()).unwrap(), SkillDeleteOutcome::LinkRemoved);
+        assert!(!agy_entry.exists());
+        assert!(fs::read_to_string(source.join(SKILL_FILE)).unwrap().contains("body v2"));
+        assert_eq!(fs::read_to_string(source.join("scripts/run.py")).unwrap(), "print('v1')\n");
+    }
+
+    #[test]
+    fn antigravity_mirror_mounts_library_and_links_to_original_without_chaining() {
+        let t = TempDir::new();
+        let lib = t.0.join("lib");
+        let original = skill(&lib, "lib-skill", "---\nname: lib-skill\ndescription: from lib\n---\n");
+        let m = manager(&t, &[&lib]);
+
+        let agy_mirror = m.mount(&original.to_string_lossy(), SkillClient::Antigravity).unwrap();
+        assert!(!is_reparse_point(&agy_mirror));
+        assert!(is_managed_mirror(&agy_mirror));
+        assert_eq!(m.list()[3].skills[0].mounted_in, vec![SkillClient::Antigravity]);
+
+        // 从 Antigravity 镜像同步到 Codex 时应直连技能库原件，不连到镜像目录。
+        let codex_link = m.link_to_client(&agy_mirror.to_string_lossy(), SkillClient::Codex).unwrap();
+        assert_eq!(path_key(&fs::read_link(&codex_link).unwrap()), path_key(&original));
+        assert_eq!(m.list()[3].skills[0].mounted_in, vec![SkillClient::Codex, SkillClient::Antigravity]);
+    }
+
+    #[test]
+    fn disabling_original_retargets_other_clients_links_and_mirrors() {
+        let t = TempDir::new();
+        let codex_orig = skill(&t.0.join("codex/skills"), "shared-one", "---\nname: shared-one\ndescription: S\n---\n");
+        let m = manager(&t, &[]);
+        let claude_link = m.link_to_client(&codex_orig.to_string_lossy(), SkillClient::Claude).unwrap();
+        let agy_mirror = m.link_to_client(&codex_orig.to_string_lossy(), SkillClient::Antigravity).unwrap();
+
+        // 在原件所在的 Codex 中停用，原件移到 codex/skills-disabled；Claude 与 Antigravity 不应断链。
+        let codex_disabled = m.set_enabled(&codex_orig.to_string_lossy(), false).unwrap();
+        assert!(codex_disabled.starts_with(t.0.join("codex/skills-disabled")));
+
+        let locations = m.list();
+        let claude_entry = locations[0].skills.iter().find(|s| s.folder_name == "shared-one").unwrap();
+        let agy_entry = locations[2].skills.iter().find(|s| s.folder_name == "shared-one").unwrap();
+        assert!(!claude_entry.link_broken);
+        assert!(!agy_entry.link_broken);
+        assert_eq!(claude_entry.link_target.as_deref().map(|p| path_key(Path::new(p))), Some(path_key(&codex_disabled)));
+        assert_eq!(agy_entry.link_target.as_deref().map(|p| path_key(Path::new(p))), Some(path_key(&codex_disabled)));
+        assert!(claude_link.join(SKILL_FILE).is_file());
+        assert!(agy_mirror.join(SKILL_FILE).is_file());
+
+        // 再在 Codex 中重新启用，指向随之回切。
+        let codex_reenabled = m.set_enabled(&codex_disabled.to_string_lossy(), true).unwrap();
+        assert_eq!(path_key(&codex_reenabled), path_key(&codex_orig));
+        let locations2 = m.list();
+        let claude_entry2 = locations2[0].skills.iter().find(|s| s.folder_name == "shared-one").unwrap();
+        let agy_entry2 = locations2[2].skills.iter().find(|s| s.folder_name == "shared-one").unwrap();
+        assert!(!claude_entry2.link_broken);
+        assert!(!agy_entry2.link_broken);
+        assert_eq!(claude_entry2.link_target.as_deref().map(|p| path_key(Path::new(p))), Some(path_key(&codex_orig)));
+        assert_eq!(agy_entry2.link_target.as_deref().map(|p| path_key(Path::new(p))), Some(path_key(&codex_orig)));
+    }
+
+    #[test]
+    fn enabling_legacy_junction_from_antigravity_disabled_migrates_to_mirror() {
+        let t = TempDir::new();
+        let source = skill(&t.0.join("codex/skills"), "old-disabled", "---\nname: old-disabled\ndescription: D\n---\n");
+        let agy_disabled = t.0.join("gemini/config/skills-disabled");
+        fs::create_dir_all(&agy_disabled).unwrap();
+        let junc = agy_disabled.join("old-disabled");
+        create_junction(&junc, &source).unwrap();
+        assert!(is_reparse_point(&junc));
+
+        let m = manager(&t, &[]);
+        let enabled = m.set_enabled(&junc.to_string_lossy(), true).unwrap();
+        assert!(enabled.starts_with(t.0.join("gemini/config/skills")));
+        assert!(!is_reparse_point(&enabled));
+        assert!(is_managed_mirror(&enabled));
+        assert!(enabled.join(SKILL_FILE).is_file());
     }
 }
