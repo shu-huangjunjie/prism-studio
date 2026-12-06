@@ -8,6 +8,8 @@ pub struct ClientAutoSyncResult {
     pub new_conversation_count: usize,
     pub message_count: usize,
     pub title_update_count: usize,
+    #[serde(default)]
+    pub archive_state_change_count: usize,
     pub warnings: Vec<String>,
     pub synced_at: String,
 }

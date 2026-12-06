@@ -2,6 +2,7 @@ use std::sync::Arc;
 use tauri::State;
 
 use super::run_blocking;
+use super::system_commands::sync_archived_folder_for_paths;
 use crate::persistence::{Database, Repository};
 use crate::services::{
     CodexAutoSyncResult, CodexClientController, CodexClientPublisher, CodexProject,
@@ -30,10 +31,14 @@ fn resolve_thread_ids(db: &Database, ids: &[String]) -> Result<Vec<String>, Stri
 pub async fn scan_codex(state: State<'_, AppState>) -> Result<CodexRecoveryReport, String> {
     let db = state.database.clone();
     let codex_home = state.paths.codex_home();
+    let vault_paths = state.paths.clone();
+    let prism_paths = state.prism.paths.clone();
     run_blocking(move || {
         let recovery = CodexRecoveryService::new(&db, Some(&codex_home));
         let report = recovery.scan();
+        recovery.sync_archived_states(&report.candidates);
         recovery.sync_existing_titles(&report.candidates);
+        let _ = sync_archived_folder_for_paths(&db, &vault_paths, &prism_paths);
         Ok(report)
     })
     .await
@@ -46,8 +51,14 @@ pub async fn recover_codex_candidates(
 ) -> Result<CodexRecoveryResult, String> {
     let db = state.database.clone();
     let codex_home = state.paths.codex_home();
-    run_blocking(move || Ok(CodexRecoveryService::new(&db, Some(&codex_home)).recover(&candidates)))
-        .await
+    let vault_paths = state.paths.clone();
+    let prism_paths = state.prism.paths.clone();
+    run_blocking(move || {
+        let res = CodexRecoveryService::new(&db, Some(&codex_home)).recover(&candidates);
+        let _ = sync_archived_folder_for_paths(&db, &vault_paths, &prism_paths);
+        Ok(res)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -141,8 +152,14 @@ pub async fn start_codex_client() -> Result<(), String> {
 pub async fn auto_sync_codex(state: State<'_, AppState>) -> Result<CodexAutoSyncResult, String> {
     let db = state.database.clone();
     let codex_home = state.paths.codex_home();
-    run_blocking(move || Ok(CodexRecoveryService::new(&db, Some(&codex_home)).auto_sync_visible()))
-        .await
+    let vault_paths = state.paths.clone();
+    let prism_paths = state.prism.paths.clone();
+    run_blocking(move || {
+        let res = CodexRecoveryService::new(&db, Some(&codex_home)).auto_sync_visible();
+        let _ = sync_archived_folder_for_paths(&db, &vault_paths, &prism_paths);
+        Ok(res)
+    })
+    .await
 }
 
 #[tauri::command]

@@ -1,6 +1,7 @@
 import React, { useState, useMemo, useEffect, useLayoutEffect, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import {
+  Archive,
   ArrowRightLeft,
   ChevronDown,
   ChevronRight,
@@ -60,6 +61,7 @@ interface SidebarProps {
   onToggleProjectPublishSelection: (convIds: string[]) => void;
   onClearSelection: () => void;
   onBatchExportMarkdown: (selectedIds: string[]) => void;
+  onBatchArchive?: (selectedIds: string[]) => void;
   onBatchDelete: (selectedIds: string[]) => void;
   onOpenFolder: (path: string) => void;
   onOpenVSCode: (path: string) => void;
@@ -67,6 +69,7 @@ interface SidebarProps {
   onReadConversationInPrism?: (conversationId: string) => void;
   onHandoff?: (conv: ConversationSummary) => void;
   onRename: (id: string, currentTitle: string) => void;
+  onArchive?: (id: string, title: string) => void;
   onDelete: (id: string, title: string) => void;
   onSetPinned: (id: string, pinned: boolean) => void;
   folderPins: FolderPin[];
@@ -88,6 +91,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onToggleProjectPublishSelection,
   onClearSelection,
   onBatchExportMarkdown,
+  onBatchArchive,
   onBatchDelete,
   onOpenFolder,
   onOpenVSCode,
@@ -95,6 +99,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onReadConversationInPrism,
   onHandoff,
   onRename,
+  onArchive,
   onDelete,
   onSetPinned,
   folderPins,
@@ -711,6 +716,17 @@ export const Sidebar: React.FC<SidebarProps> = ({
             <FileDown size={12} />
             {t.sidebar.batchExportMd}
           </button>
+          {onBatchArchive && (
+            <button
+              type="button"
+              onClick={() => onBatchArchive(Array.from(publishSelection))}
+              title={t.sidebar.batchArchiveTooltip}
+              className="flex items-center gap-1 px-2 py-1 rounded-lg border border-amber-400/30 text-amber-200 hover:bg-amber-500/25 transition-colors"
+            >
+              <Archive size={12} />
+              {t.sidebar.batchArchive}
+            </button>
+          )}
           <button
             type="button"
             onClick={() => onBatchDelete(Array.from(publishSelection))}
@@ -876,6 +892,19 @@ export const Sidebar: React.FC<SidebarProps> = ({
                   <Edit2 size={12} className="text-slate-400" />
                   {t.sidebar.menuRename}
                 </button>
+                {onArchive && (
+                  <button
+                    role="menuitem"
+                    onClick={() => {
+                      onArchive(contextMenu.conv.id, contextMenu.conv.title);
+                      closeContextMenu();
+                    }}
+                    className="w-full flex items-center gap-2 px-3 py-1.5 rounded-xl hover:bg-amber-50 dark:hover:bg-amber-500/15 text-amber-700 dark:text-amber-300 text-left transition-colors"
+                  >
+                    <Archive size={12} />
+                    {t.sidebar.menuArchive}
+                  </button>
+                )}
                 <button
                   onClick={() => {
                     onDelete(contextMenu.conv.id, contextMenu.conv.title);

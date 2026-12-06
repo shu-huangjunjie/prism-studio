@@ -325,11 +325,115 @@ impl<'a> Repository<'a> {
     pub fn set_archived(&self, id: &str, archived: bool) -> Result<bool> {
         let conn = self.db.lock_conn();
         let now = now_iso();
+        let archive_source = if archived { "manual" } else { "" };
         let rows = conn.execute(
-            "UPDATE conversations SET archived = ?1, updated_at = ?2 WHERE id = ?3",
-            params![archived as i64, now, id],
+            "UPDATE conversations SET archived = ?1, archive_source = ?2, updated_at = ?3 WHERE id = ?4",
+            params![archived as i64, archive_source, now, id],
         )?;
         Ok(rows > 0)
+    }
+
+    pub fn set_archived_batch(&self, ids: &[String], archived: bool) -> Result<usize> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let mut connection = self.db.lock_conn();
+        let tx = connection.transaction()?;
+        let now = now_iso();
+        let archive_source = if archived { "manual" } else { "" };
+        let mut updated = 0usize;
+        for id in ids {
+            updated += tx.execute(
+                "UPDATE conversations SET archived = ?1, archive_source = ?2, updated_at = ?3 WHERE id = ?4",
+                params![archived as i64, archive_source, now, id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    pub fn set_client_archived(&self, id: &str, archived: bool) -> Result<bool> {
+        let conn = self.db.lock_conn();
+        let rows = if archived {
+            conn.execute(
+                "UPDATE conversations
+                 SET archived = 1,
+                     archive_source = CASE WHEN archive_source = 'manual' THEN 'manual' ELSE 'client' END
+                 WHERE id = ?1 AND archived = 0",
+                params![id],
+            )?
+        } else {
+            conn.execute(
+                "UPDATE conversations
+                 SET archived = 0, archive_source = ''
+                 WHERE id = ?1 AND archived = 1 AND archive_source = 'client'",
+                params![id],
+            )?
+        };
+        Ok(rows > 0)
+    }
+
+    /// Synchronizes client-side archive flags (e.g. Antigravity `annotations/*.pbtxt` `archived:true`
+    /// or Codex `threads.archived = 1`) into the local database without overriding conversations that
+    /// the user manually archived inside PrismStudio.
+    /// Returns `(newly_archived, newly_unarchived)`.
+    pub fn sync_client_archive_states(
+        &self,
+        source_type: &str,
+        client_states: &HashMap<String, bool>,
+    ) -> Result<(usize, usize)> {
+        if client_states.is_empty() {
+            return Ok((0, 0));
+        }
+        let mut connection = self.db.lock_conn();
+        let tx = connection.transaction()?;
+        let mut newly_archived = 0usize;
+        let mut newly_unarchived = 0usize;
+
+        for (source_id, is_archived) in client_states {
+            let (lower, upper) = source_prefix_range(source_type, source_id);
+            let mut stmt = tx.prepare_cached(
+                "SELECT DISTINCT conversation_id FROM messages
+                 WHERE source_type = ?1 AND source_external_id >= ?2 AND source_external_id < ?3",
+            )?;
+            let conv_ids: Vec<String> = stmt
+                .query_map(params![source_type, lower, upper], |row| row.get(0))?
+                .filter_map(|r| r.ok())
+                .collect();
+
+            for conv_id in conv_ids {
+                if *is_archived {
+                    let changed = tx.execute(
+                        "UPDATE conversations
+                         SET archived = 1,
+                             archive_source = CASE WHEN archive_source = 'manual' THEN 'manual' ELSE 'client' END
+                         WHERE id = ?1 AND archived = 0",
+                        params![conv_id],
+                    )?;
+                    newly_archived += changed;
+                } else {
+                    let changed = tx.execute(
+                        "UPDATE conversations
+                         SET archived = 0, archive_source = ''
+                         WHERE id = ?1 AND archived = 1 AND archive_source = 'client'",
+                        params![conv_id],
+                    )?;
+                    newly_unarchived += changed;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok((newly_archived, newly_unarchived))
+    }
+
+    pub fn count_archived_conversations(&self) -> Result<usize> {
+        let conn = self.db.lock_conn();
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM conversations WHERE archived = 1",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(count.max(0) as usize)
     }
 
     /// Pinning is local metadata; it never changes message recency or import IDs.

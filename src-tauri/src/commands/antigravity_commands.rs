@@ -1,6 +1,7 @@
 use tauri::State;
 
 use super::run_blocking;
+use super::system_commands::sync_archived_folder_for_paths;
 use crate::services::{
     AntigravityCandidate, AntigravityClientController, AntigravityProject,
     AntigravityPublishPreview, AntigravityPublishResult, AntigravityPublisher,
@@ -15,10 +16,14 @@ pub async fn scan_antigravity(
 ) -> Result<AntigravityRecoveryReport, String> {
     let db = state.database.clone();
     let home = state.paths.antigravity_home();
+    let vault_paths = state.paths.clone();
+    let prism_paths = state.prism.paths.clone();
     run_blocking(move || {
         let recovery = AntigravityRecoveryService::new(&db, Some(&home));
         let report = recovery.scan();
+        recovery.sync_archived_states(&report.candidates);
         recovery.sync_existing_titles(&report.candidates);
+        let _ = sync_archived_folder_for_paths(&db, &vault_paths, &prism_paths);
         Ok(report)
     })
     .await
@@ -31,8 +36,12 @@ pub async fn recover_antigravity_candidates(
 ) -> Result<AntigravityRecoveryResult, String> {
     let db = state.database.clone();
     let home = state.paths.antigravity_home();
+    let vault_paths = state.paths.clone();
+    let prism_paths = state.prism.paths.clone();
     run_blocking(move || {
-        Ok(AntigravityRecoveryService::new(&db, Some(&home)).recover(&candidates))
+        let res = AntigravityRecoveryService::new(&db, Some(&home)).recover(&candidates);
+        let _ = sync_archived_folder_for_paths(&db, &vault_paths, &prism_paths);
+        Ok(res)
     })
     .await
 }
@@ -96,5 +105,12 @@ pub async fn auto_sync_antigravity(
 ) -> Result<ClientAutoSyncResult, String> {
     let db = state.database.clone();
     let home = state.paths.antigravity_home();
-    run_blocking(move || Ok(AntigravityRecoveryService::new(&db, Some(&home)).auto_sync())).await
+    let vault_paths = state.paths.clone();
+    let prism_paths = state.prism.paths.clone();
+    run_blocking(move || {
+        let res = AntigravityRecoveryService::new(&db, Some(&home)).auto_sync();
+        let _ = sync_archived_folder_for_paths(&db, &vault_paths, &prism_paths);
+        Ok(res)
+    })
+    .await
 }

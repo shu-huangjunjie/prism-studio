@@ -127,8 +127,9 @@ where
 /// - `"pdf"`: PDF documents
 /// - `"html"`: HTML pages
 /// - `"image"`: Images that can be previewed inline via AssetServer
+/// - `"office"`: Office documents (PowerPoint, Word, Excel, WPS, OpenDocument, RTF) with inline preview
 /// - `"code"`: Editable source code, config, structured text, CSV/TSV, logs
-/// - `"file"`: All other files (CAD/3D `.stl`/`.x_t`/`.step`, datasets `.npz`/`.pth`, Office, archives, binaries, etc.)
+/// - `"file"`: All other files (CAD/3D `.stl`/`.x_t`/`.step`, datasets `.npz`/`.pth`, archives, binaries, etc.)
 fn classify_file(path: &Path) -> (&'static str, String) {
     let ext = path
         .extension()
@@ -136,12 +137,23 @@ fn classify_file(path: &Path) -> (&'static str, String) {
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
 
+    if super::office::is_office_extension(&ext) {
+        return ("office", ext);
+    }
+
     match ext.as_str() {
         "md" | "markdown" | "mdx" => return ("markdown", "markdown".to_string()),
         "pdf" => return ("pdf", "pdf".to_string()),
         "html" | "htm" => return ("html", "html".to_string()),
         "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "bmp" | "ico" | "avif" => {
             return ("image", ext);
+        }
+        "mp4" | "webm" | "mov" | "m4v" | "mkv" | "avi" | "ogv" | "ogg" | "mp3" | "wav" | "flac"
+        | "m4a" => {
+            return ("video", ext);
+        }
+        "stl" | "obj" => {
+            return ("model3d", ext);
         }
         "py" | "pyw" | "pyi" => return ("code", "python".to_string()),
         "js" | "mjs" | "cjs" | "jsx" => return ("code", "javascript".to_string()),
@@ -1016,6 +1028,261 @@ pub async fn reveal_in_explorer(path: String) -> Result<(), String> {
         }
     })
     .await
+}
+
+#[tauri::command]
+pub async fn get_office_engines_info() -> Result<super::office::OfficeEnginesInfo, String> {
+    run_blocking(|| Ok(super::office::detect_office_engines())).await
+}
+
+#[tauri::command]
+pub async fn get_office_cache_stats(
+    state: State<'_, AppState>,
+) -> Result<super::office::OfficeCacheStats, String> {
+    let data_dir = state.prism.paths.data_dir.clone();
+    run_blocking(move || Ok(super::office::get_office_cache_stats(&data_dir))).await
+}
+
+#[tauri::command]
+pub async fn clear_office_preview_cache(
+    state: State<'_, AppState>,
+) -> Result<super::office::OfficeCacheStats, String> {
+    let data_dir = state.prism.paths.data_dir.clone();
+    run_blocking(move || super::office::clear_office_preview_cache(&data_dir)).await
+}
+
+#[tauri::command]
+pub async fn prepare_office_pdf_preview(
+    file_path: String,
+    force_refresh: Option<bool>,
+    state: State<'_, AppState>,
+) -> Result<super::office::OfficePdfPreviewPayload, String> {
+    let data_dir = state.prism.paths.data_dir.clone();
+    let server = state.prism.asset_server.clone();
+    let force = force_refresh.unwrap_or(false);
+    run_blocking(move || {
+        let payload = super::office::prepare_office_pdf_preview(&data_dir, &file_path, force)?;
+        let cache_dir = data_dir.join("office-cache");
+        server.authorize_dir(&cache_dir);
+        server.authorize_file_context(Path::new(&payload.pdf_path));
+        Ok(payload)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn read_office_structured_preview(
+    file_path: String,
+    state: State<'_, AppState>,
+) -> Result<super::office::OfficeStructuredPreview, String> {
+    let data_dir = state.prism.paths.data_dir.clone();
+    let server = state.prism.asset_server.clone();
+    run_blocking(move || {
+        let payload = super::office::read_office_structured_preview(&data_dir, &file_path)?;
+        let cache_dir = data_dir.join("office-cache");
+        if cache_dir.is_dir() {
+            server.authorize_dir(&cache_dir);
+        }
+        Ok(payload)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn get_context_menu_status() -> Result<super::context_menu::ContextMenuStatus, String> {
+    run_blocking(super::context_menu::get_status).await
+}
+
+#[tauri::command]
+pub async fn set_context_menu_enabled(
+    enabled: bool,
+) -> Result<super::context_menu::ContextMenuStatus, String> {
+    run_blocking(move || super::context_menu::set_enabled(enabled)).await
+}
+
+#[tauri::command]
+pub async fn get_global_hotkey_status(
+    state: State<'_, AppState>,
+) -> Result<super::global_hotkey::GlobalHotkeyStatus, String> {
+    Ok(state.prism.global_hotkey.status())
+}
+
+#[tauri::command]
+pub async fn set_global_hotkey_config(
+    enabled: bool,
+    shortcut: String,
+    state: State<'_, AppState>,
+) -> Result<super::global_hotkey::GlobalHotkeyStatus, String> {
+    let mgr = state.prism.global_hotkey.clone();
+    let paths = state.prism.paths.clone();
+    run_blocking(move || {
+        let status = mgr.reconfigure(enabled, shortcut.clone());
+        let mut prefs = paths.load_preferences();
+        prefs.global_hotkey_enabled = enabled;
+        prefs.global_hotkey = shortcut;
+        let _ = paths.save_preferences(&prefs);
+        Ok(status)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn set_close_to_tray(enabled: bool, state: State<'_, AppState>) -> Result<bool, String> {
+    state
+        .prism
+        .close_to_tray
+        .store(enabled, std::sync::atomic::Ordering::Relaxed);
+    let paths = state.prism.paths.clone();
+    run_blocking(move || {
+        let mut prefs = paths.load_preferences();
+        prefs.close_to_tray = enabled;
+        paths.save_preferences(&prefs)?;
+        Ok(enabled)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn start_interactive_terminal(
+    cwd: Option<String>,
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    let term = state.prism.terminal.clone();
+    run_blocking(move || term.start_session(app, cwd)).await
+}
+
+#[tauri::command]
+pub async fn write_terminal_input(
+    session_id: String,
+    input: String,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let term = state.prism.terminal.clone();
+    run_blocking(move || term.write_input(&session_id, &input)).await
+}
+
+#[tauri::command]
+pub async fn stop_interactive_terminal(
+    session_id: String,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let term = state.prism.terminal.clone();
+    run_blocking(move || term.stop_session(&session_id)).await
+}
+
+#[tauri::command]
+pub async fn get_workspace_git_status(
+    root_path: String,
+) -> Result<super::git_panel::GitWorkspaceStatus, String> {
+    run_blocking(move || super::git_panel::get_workspace_git_status(&root_path)).await
+}
+
+#[tauri::command]
+pub async fn get_git_file_diff(
+    root_path: String,
+    rel_path: String,
+    staged: bool,
+) -> Result<super::git_panel::GitDiffPayload, String> {
+    run_blocking(move || super::git_panel::get_git_file_diff(&root_path, &rel_path, staged)).await
+}
+
+#[tauri::command]
+pub async fn git_stage_file(root_path: String, rel_path: String) -> Result<(), String> {
+    run_blocking(move || super::git_panel::git_stage_file(&root_path, &rel_path)).await
+}
+
+#[tauri::command]
+pub async fn git_unstage_file(root_path: String, rel_path: String) -> Result<(), String> {
+    run_blocking(move || super::git_panel::git_unstage_file(&root_path, &rel_path)).await
+}
+
+#[tauri::command]
+pub async fn git_commit_changes(
+    root_path: String,
+    message: String,
+    stage_all: Option<bool>,
+) -> Result<String, String> {
+    run_blocking(move || {
+        super::git_panel::git_commit_changes(&root_path, &message, stage_all.unwrap_or(false))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn git_sync_remote(root_path: String, action: String) -> Result<String, String> {
+    run_blocking(move || super::git_panel::git_sync_remote(&root_path, &action)).await
+}
+
+#[tauri::command]
+pub async fn save_binary_file(
+    file_path: String,
+    base64_data: String,
+    state: State<'_, AppState>,
+) -> Result<SaveResult, String> {
+    let server = state.prism.asset_server.clone();
+    run_blocking(move || {
+        let cleaned = normalize_windows_path(&file_path);
+        let path = Path::new(&cleaned);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("无法创建父目录：{e}"))?;
+        }
+        let bytes = decode_standard_base64(&base64_data)?;
+        std::fs::write(path, &bytes).map_err(|e| format!("保存二进制文件失败：{e}"))?;
+        server.authorize_file_context(path);
+
+        let meta = std::fs::metadata(path).map_err(|e| format!("读取保存结果失败：{e}"))?;
+        let modified_ms = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(&cleaned)
+            .to_string();
+        let slash_path = to_slash_path(path);
+        Ok(SaveResult {
+            path: cleaned,
+            slash_path,
+            name,
+            size_bytes: meta.len(),
+            modified_ms,
+        })
+    })
+    .await
+}
+
+fn decode_standard_base64(raw: &str) -> Result<Vec<u8>, String> {
+    let stripped = raw
+        .split_once(',')
+        .map(|(_, b64)| b64)
+        .unwrap_or(raw);
+    let mut out = Vec::with_capacity(stripped.len() * 3 / 4);
+    let mut val: u32 = 0;
+    let mut bits: i32 = -8;
+    for &b in stripped.as_bytes() {
+        if b.is_ascii_whitespace() || b == b'=' {
+            continue;
+        }
+        let d = match b {
+            b'A'..=b'Z' => (b - b'A') as u32,
+            b'a'..=b'z' => (b - b'a' + 26) as u32,
+            b'0'..=b'9' => (b - b'0' + 52) as u32,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => return Err("无效的 Base64 数据".to_string()),
+        };
+        val = (val << 6) | d;
+        bits += 6;
+        if bits >= 0 {
+            out.push(((val >> bits) & 0xFF) as u8);
+            bits -= 8;
+        }
+    }
+    Ok(out)
 }
 
 #[tauri::command]
@@ -2090,6 +2357,9 @@ mod tests {
         std::fs::write(tmp_root.join("preview.png"), b"\x89PNG\r\n\x1a\n").expect("write png");
         std::fs::write(tmp_root.join("field.npz"), b"PK\x03\x04\x00\x00").expect("write npz");
         std::fs::write(tmp_root.join("report.docx"), b"PK\x03\x04\x00\x00").expect("write docx");
+        std::fs::write(tmp_root.join("slides.pptx"), b"PK\x03\x04\x00\x00").expect("write pptx");
+        std::fs::write(tmp_root.join("budget.xlsx"), b"PK\x03\x04\x00\x00").expect("write xlsx");
+        std::fs::write(tmp_root.join("note.wps"), b"\xd0\xcf\x11\xe0").expect("write wps");
         std::fs::write(tmp_root.join("Makefile"), "all:\n\techo ok\n").expect("write Makefile");
         std::fs::write(tmp_root.join("raw_blob"), b"\x00\xff\x01").expect("write raw_blob");
 
@@ -2120,7 +2390,7 @@ mod tests {
             .iter()
             .find(|n| n.name == "tundish-solidworks.STL")
             .expect("STL file");
-        assert_eq!(stl_upper.kind, "file");
+        assert_eq!(stl_upper.kind, "model3d");
         assert_eq!(stl_upper.language.as_deref(), Some("stl"));
 
         let csv = nodes.iter().find(|n| n.name == "mesh_audit.csv").expect("csv");
@@ -2136,8 +2406,20 @@ mod tests {
         assert_eq!(npz.language.as_deref(), Some("npz"));
 
         let docx = nodes.iter().find(|n| n.name == "report.docx").expect("docx");
-        assert_eq!(docx.kind, "file");
+        assert_eq!(docx.kind, "office");
         assert_eq!(docx.language.as_deref(), Some("docx"));
+
+        let pptx = nodes.iter().find(|n| n.name == "slides.pptx").expect("pptx");
+        assert_eq!(pptx.kind, "office");
+        assert_eq!(pptx.language.as_deref(), Some("pptx"));
+
+        let xlsx = nodes.iter().find(|n| n.name == "budget.xlsx").expect("xlsx");
+        assert_eq!(xlsx.kind, "office");
+        assert_eq!(xlsx.language.as_deref(), Some("xlsx"));
+
+        let wps = nodes.iter().find(|n| n.name == "note.wps").expect("wps");
+        assert_eq!(wps.kind, "office");
+        assert_eq!(wps.language.as_deref(), Some("wps"));
 
         let makefile = nodes.iter().find(|n| n.name == "Makefile").expect("Makefile");
         assert_eq!(makefile.kind, "code");

@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useLayoutEffect, useMemo, useRef } from 'react';
 import {
+  Archive,
   ArrowRightLeft,
   BookOpen,
   Braces,
@@ -32,6 +33,7 @@ interface ChatViewProps {
   messages: CanonicalMessage[];
   isLoading: boolean;
   onRename: (id: string, currentTitle: string) => void;
+  onArchive?: (id: string, title: string) => void;
   onDelete: (id: string, title: string) => void;
   onExportMarkdown: (id: string, title: string, projectPath?: string | null) => void;
   onExportJson: (id: string, title: string, projectPath?: string | null) => void;
@@ -60,6 +62,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
   messages,
   isLoading,
   onRename,
+  onArchive,
   onDelete,
   onExportMarkdown,
   onExportJson,
@@ -371,6 +374,16 @@ export const ChatView: React.FC<ChatViewProps> = ({
                 },
               ]}
             />
+
+            {onArchive && (
+              <Button
+                icon={<Archive size={13} />}
+                onClick={() => onArchive(conversation.id, conversation.title)}
+                title={t.chat.archiveTooltip}
+                aria-label={t.chat.archiveTooltip}
+                className="px-2"
+              />
+            )}
 
             <Button
               variant="danger"

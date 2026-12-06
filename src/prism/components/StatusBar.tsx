@@ -47,6 +47,9 @@ const KIND_LABELS: Record<string, string> = {
   html: 'HTML 交互网页',
   code: '轻量代码编辑',
   image: '图片预览',
+  video: '视频 / 动画播放',
+  model3d: '3D 几何模型预览',
+  office: 'Office 办公文档预览',
   file: '文件详情 / 系统打开',
 };
 
@@ -169,11 +172,13 @@ export const StatusBar: React.FC<StatusBarProps> = ({
           >
             {activeTab.kind === 'code'
               ? `${(activeTab.language || 'code').toUpperCase()} · UTF-8`
-              : activeTab.kind === 'file' &&
-                  activeTab.language &&
-                  activeTab.language !== 'file'
-                ? `${activeTab.language.toUpperCase()} · ${KIND_LABELS.file}`
-                : KIND_LABELS[activeTab.kind] || activeTab.kind}
+              : activeTab.kind === 'office'
+                ? `${(activeTab.language || 'office').toUpperCase()} · ${KIND_LABELS.office}`
+                : activeTab.kind === 'file' &&
+                    activeTab.language &&
+                    activeTab.language !== 'file'
+                  ? `${activeTab.language.toUpperCase()} · ${KIND_LABELS.file}`
+                  : KIND_LABELS[activeTab.kind] || activeTab.kind}
           </span>
         )}
 

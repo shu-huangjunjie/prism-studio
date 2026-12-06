@@ -4,7 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-pub const SCHEMA_VERSION: i64 = 10;
+pub const SCHEMA_VERSION: i64 = 11;
 
 const FOLDER_PINS_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS folder_pins (
     source TEXT NOT NULL CHECK (source IN ('codex', 'antigravity', 'claude', 't3code')),
@@ -40,6 +40,7 @@ CREATE TABLE IF NOT EXISTS conversations (
     project_path TEXT,
     source_kind TEXT NOT NULL DEFAULT 'general',
     archived INTEGER NOT NULL DEFAULT 0 CHECK (archived IN (0, 1)),
+    archive_source TEXT NOT NULL DEFAULT '',
     pinned_at TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
@@ -251,6 +252,12 @@ impl Database {
                 "title_user_edited",
                 "INTEGER NOT NULL DEFAULT 0 CHECK (title_user_edited IN (0, 1))",
             )?;
+            Self::add_column_if_missing(
+                &tx,
+                "conversations",
+                "archive_source",
+                "TEXT NOT NULL DEFAULT ''",
+            )?;
             version = SCHEMA_VERSION;
             tx.execute(&format!("PRAGMA user_version = {}", version), [])?;
         } else {
@@ -334,6 +341,19 @@ impl Database {
                     ALTER TABLE folder_pins_new RENAME TO folder_pins;",
                 )?;
                 version = 10;
+            }
+            if version < 11 {
+                Self::add_column_if_missing(
+                    &tx,
+                    "conversations",
+                    "archive_source",
+                    "TEXT NOT NULL DEFAULT ''",
+                )?;
+                tx.execute(
+                    "UPDATE conversations SET archive_source = 'manual' WHERE archived = 1 AND archive_source = ''",
+                    [],
+                )?;
+                version = 11;
             }
             tx.execute(&format!("PRAGMA user_version = {}", version), [])?;
         }
@@ -462,7 +482,7 @@ mod tests {
         }
 
         let db = Database::new(&db_path, &backups).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 10);
+        assert_eq!(db.schema_version().unwrap(), SCHEMA_VERSION);
 
         let repo = crate::persistence::Repository::new(&db);
         repo.set_folder_pinned("t3code", r"E:\tools", true).unwrap();
@@ -471,6 +491,59 @@ mod tests {
         assert!(pins.iter().any(|p| p.source == "codex" && p.path == r"c:\demo"));
         assert!(pins.iter().any(|p| p.source == "t3code" && p.path == r"e:\tools"));
 
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_v10_migrates_to_v11_with_archive_source() {
+        let temp_dir = std::env::temp_dir().join(format!("test_db_v10_v11_{}", uuid::Uuid::new_v4()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+        let db_path = temp_dir.join("conversations.db");
+        let backups = temp_dir.join("backups");
+
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE conversations (
+                    id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    source_title TEXT,
+                    title_user_edited INTEGER NOT NULL DEFAULT 0,
+                    system_prompt TEXT NOT NULL DEFAULT '',
+                    active_provider_id TEXT,
+                    active_model TEXT,
+                    active_leaf_message_id TEXT,
+                    project_path TEXT,
+                    source_kind TEXT NOT NULL DEFAULT 'general',
+                    archived INTEGER NOT NULL DEFAULT 0,
+                    pinned_at TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                INSERT INTO conversations (id, title, archived, created_at, updated_at)
+                VALUES ('c-arch', 'Old Archived', 1, '2026-10-01T00:00:00Z', '2026-10-01T00:00:00Z');
+                INSERT INTO conversations (id, title, archived, created_at, updated_at)
+                VALUES ('c-live', 'Active', 0, '2026-10-01T00:00:00Z', '2026-10-01T00:00:00Z');
+                PRAGMA user_version = 10;",
+            )
+            .unwrap();
+        }
+
+        let db = Database::new(&db_path, &backups).unwrap();
+        assert_eq!(db.schema_version().unwrap(), 11);
+
+        let conn = db.lock_conn();
+        let arch_src: String = conn
+            .query_row("SELECT archive_source FROM conversations WHERE id = 'c-arch'", [], |r| r.get(0))
+            .unwrap();
+        let live_src: String = conn
+            .query_row("SELECT archive_source FROM conversations WHERE id = 'c-live'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(arch_src, "manual");
+        assert_eq!(live_src, "");
+
+        drop(conn);
         let _ = fs::remove_dir_all(&temp_dir);
     }
 }

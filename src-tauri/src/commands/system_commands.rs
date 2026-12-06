@@ -3,6 +3,7 @@ use std::process::Command;
 use tauri::{AppHandle, Emitter, State};
 
 use super::run_blocking;
+use crate::persistence::{Database, Repository};
 use crate::prism::bridge::PrismBridgeAction as InProcessPrismAction;
 use crate::services::{
     clone_or_pull_archive_repo as git_clone_or_pull_archive_repo, detect_machine_name,
@@ -10,11 +11,11 @@ use crate::services::{
     list_archive_workspaces as data_list_archive_workspaces,
     push_machine_archive_to_github as git_push_machine_archive,
     read_archive_markdown_file as data_read_archive_markdown, resolve_vault_conversation,
-    AntigravityRecoveryService, ArchiveBrowseResult, ClaudeRecoveryService, ClientAutoSyncResult,
-    CodexAutoSyncResult, CodexRecoveryService, DataService, GitArchivePushOptions,
-    GitArchivePushResult, GitArchiveSyncResult, GitRepoStatus, MachineArchiveImportResult,
-    MachineArchiveOptions, MachineArchiveResult, PrismStudioStatus, QuickLaunchService,
-    QuickLaunchTool, T3CodeRecoveryService, VSCodeLauncher, VaultFocusPayload,
+    AntigravityRecoveryService, ArchiveBrowseResult, ArchivedFolderStatus, ClaudeRecoveryService,
+    ClientAutoSyncResult, CodexAutoSyncResult, CodexRecoveryService, DataService,
+    GitArchivePushOptions, GitArchivePushResult, GitArchiveSyncResult, GitRepoStatus,
+    MachineArchiveImportResult, MachineArchiveOptions, MachineArchiveResult, PrismStudioStatus,
+    QuickLaunchService, QuickLaunchTool, T3CodeRecoveryService, VSCodeLauncher, VaultFocusPayload,
 };
 use crate::util::normalize_windows_path;
 use crate::AppState;
@@ -26,6 +27,36 @@ pub struct AppPathsInfo {
     pub database: String,
     pub backups: String,
     pub logs: String,
+    pub archived_conversations: String,
+}
+
+pub fn resolve_archived_folder_paths(
+    vault_paths: &crate::paths::AppPaths,
+    prism_paths: &crate::prism::paths::AppPaths,
+) -> (PathBuf, PathBuf, bool) {
+    let default_dir = vault_paths.archived_conversations.clone();
+    let prefs = prism_paths.load_preferences();
+    if let Some(custom_raw) = prefs
+        .archived_conversations_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let custom = PathBuf::from(normalize_windows_path(custom_raw));
+        let is_custom = custom != default_dir;
+        return (custom, default_dir, is_custom);
+    }
+    (default_dir.clone(), default_dir, false)
+}
+
+pub fn sync_archived_folder_for_paths(
+    db: &Database,
+    vault_paths: &crate::paths::AppPaths,
+    prism_paths: &crate::prism::paths::AppPaths,
+) -> Result<ArchivedFolderStatus, String> {
+    let (target_dir, default_dir, is_custom) =
+        resolve_archived_folder_paths(vault_paths, prism_paths);
+    DataService::new(db).sync_archived_conversations_folder(&target_dir, &default_dir, is_custom)
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -39,6 +70,8 @@ pub struct AllHarnessSyncReport {
     pub total_synced_conversations: usize,
     pub total_messages: usize,
     pub total_title_updates: usize,
+    #[serde(default)]
+    pub total_archive_state_changes: usize,
     pub synced_at: String,
 }
 
@@ -47,6 +80,8 @@ pub async fn sync_all_harnesses(
     state: State<'_, AppState>,
 ) -> Result<AllHarnessSyncReport, String> {
     let db = state.database.clone();
+    let vault_paths = state.paths.clone();
+    let prism_paths = state.prism.paths.clone();
     let codex_home = state.paths.codex_home();
     let agy_home = state.paths.antigravity_home();
     let claude_home = state.paths.claude_home();
@@ -57,6 +92,7 @@ pub async fn sync_all_harnesses(
         let antigravity = AntigravityRecoveryService::new(&db, Some(&agy_home)).auto_sync();
         let claude = ClaudeRecoveryService::new(&db, Some(&claude_home)).auto_sync();
         let t3code = T3CodeRecoveryService::new(&db, Some(&t3_home)).auto_sync();
+        let _ = sync_archived_folder_for_paths(&db, &vault_paths, &prism_paths);
 
         let total_scanned =
             codex.scanned_count + antigravity.scanned_count + claude.scanned_count + t3code.scanned_count;
@@ -74,6 +110,10 @@ pub async fn sync_all_harnesses(
             + antigravity.title_update_count
             + claude.title_update_count
             + t3code.title_update_count;
+        let total_archive_state_changes = codex.archive_state_change_count
+            + antigravity.archive_state_change_count
+            + claude.archive_state_change_count
+            + t3code.archive_state_change_count;
 
         Ok(AllHarnessSyncReport {
             codex,
@@ -85,8 +125,122 @@ pub async fn sync_all_harnesses(
             total_synced_conversations,
             total_messages,
             total_title_updates,
+            total_archive_state_changes,
             synced_at: chrono::Utc::now().to_rfc3339(),
         })
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn get_archived_folder_status(
+    state: State<'_, AppState>,
+) -> Result<ArchivedFolderStatus, String> {
+    let db = state.database.clone();
+    let vault_paths = state.paths.clone();
+    let prism_paths = state.prism.paths.clone();
+    run_blocking(move || {
+        let (target_dir, default_dir, is_custom) =
+            resolve_archived_folder_paths(&vault_paths, &prism_paths);
+        if !target_dir.join("README.md").is_file() {
+            return DataService::new(&db).sync_archived_conversations_folder(
+                &target_dir,
+                &default_dir,
+                is_custom,
+            );
+        }
+        let archived = Repository::new(&db)
+            .list_conversations(true, None)
+            .map_err(|e| format!("读取已归档会话统计失败：{}", e))?;
+        let mut counts_by_source = std::collections::BTreeMap::new();
+        for key in ["antigravity", "codex", "claude", "t3code"] {
+            counts_by_source.insert(key.to_string(), 0usize);
+        }
+        for conv in &archived {
+            let bucket = match conv.source_kind.as_str() {
+                "antigravity" => "antigravity",
+                "claude" => "claude",
+                "t3code" => "t3code",
+                _ => "codex",
+            };
+            *counts_by_source.entry(bucket.to_string()).or_insert(0) += 1;
+        }
+        Ok(ArchivedFolderStatus {
+            folder_path: target_dir.to_string_lossy().to_string(),
+            default_folder_path: default_dir.to_string_lossy().to_string(),
+            is_custom,
+            archived_count: archived.len(),
+            written_files: 0,
+            removed_files: 0,
+            counts_by_source,
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn sync_archived_conversations_folder(
+    state: State<'_, AppState>,
+) -> Result<ArchivedFolderStatus, String> {
+    let db = state.database.clone();
+    let vault_paths = state.paths.clone();
+    let prism_paths = state.prism.paths.clone();
+    run_blocking(move || sync_archived_folder_for_paths(&db, &vault_paths, &prism_paths)).await
+}
+
+#[tauri::command]
+pub async fn set_archived_conversations_dir(
+    state: State<'_, AppState>,
+    path: Option<String>,
+) -> Result<ArchivedFolderStatus, String> {
+    let db = state.database.clone();
+    let vault_paths = state.paths.clone();
+    let prism_paths = state.prism.paths.clone();
+    run_blocking(move || {
+        let mut prefs = prism_paths.load_preferences();
+        prefs.archived_conversations_dir = path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(normalize_windows_path);
+        prism_paths.save_preferences(&prefs)?;
+        sync_archived_folder_for_paths(&db, &vault_paths, &prism_paths)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn open_archived_conversations_folder(
+    state: State<'_, AppState>,
+) -> Result<ArchivedFolderStatus, String> {
+    let db = state.database.clone();
+    let vault_paths = state.paths.clone();
+    let prism_paths = state.prism.paths.clone();
+    run_blocking(move || {
+        let status = sync_archived_folder_for_paths(&db, &vault_paths, &prism_paths)?;
+        let target = PathBuf::from(&status.folder_path);
+        #[cfg(target_os = "windows")]
+        {
+            Command::new("explorer.exe")
+                .arg(&target)
+                .spawn()
+                .map_err(|e| format!("打开归档文件夹失败: {}", e))?;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            Command::new("open")
+                .arg(&target)
+                .spawn()
+                .map_err(|e| format!("打开归档文件夹失败: {}", e))?;
+        }
+        #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+        {
+            Command::new("xdg-open")
+                .arg(&target)
+                .spawn()
+                .map_err(|e| format!("打开归档文件夹失败: {}", e))?;
+        }
+        Ok(status)
     })
     .await
 }
@@ -111,9 +265,13 @@ pub async fn import_machine_archive(
     archive_dir: String,
 ) -> Result<MachineArchiveImportResult, String> {
     let db = state.database.clone();
+    let vault_paths = state.paths.clone();
+    let prism_paths = state.prism.paths.clone();
     run_blocking(move || {
         let dir = PathBuf::from(normalize_windows_path(&archive_dir));
-        DataService::new(&db).import_machine_archive(&dir)
+        let res = DataService::new(&db).import_machine_archive(&dir)?;
+        let _ = sync_archived_folder_for_paths(&db, &vault_paths, &prism_paths);
+        Ok(res)
     })
     .await
 }
@@ -242,12 +400,14 @@ pub async fn open_vscode(path: String) -> Result<String, String> {
 
 #[tauri::command]
 pub fn get_app_paths(state: State<'_, AppState>) -> AppPathsInfo {
+    let (archived_dir, _, _) = resolve_archived_folder_paths(&state.paths, &state.prism.paths);
     AppPathsInfo {
         root: state.paths.root.to_string_lossy().to_string(),
         data: state.paths.data.to_string_lossy().to_string(),
         database: state.paths.database.to_string_lossy().to_string(),
         backups: state.paths.backups.to_string_lossy().to_string(),
         logs: state.paths.logs.to_string_lossy().to_string(),
+        archived_conversations: archived_dir.to_string_lossy().to_string(),
     }
 }
 

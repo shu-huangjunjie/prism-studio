@@ -58,7 +58,7 @@ const TOOL_SPECS: &[ToolSpec] = &[
         name: "Codex",
         category: QuickLaunchCategory::AiApp,
         supports_folder: true,
-        process_names: &["ChatGPT.exe", "Codex.exe"],
+        process_names: &["ChatGPT.exe"],
         detect: detect_codex_app,
     },
     ToolSpec {
@@ -474,7 +474,9 @@ fn build_powershell_cli_script(
     strip_claude_provider: bool,
     custom_command: Option<&str>,
 ) -> String {
-    let mut parts: Vec<String> = Vec::new();
+    let mut parts: Vec<String> = vec![
+        "[Console]::InputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)".to_string(),
+    ];
     if strip_claude_provider {
         for key in crate::services::claude_accounts::PROVIDER_KEYS {
             parts.push(format!(
@@ -494,6 +496,22 @@ fn build_powershell_cli_script(
         parts.push(format!("& '{}'", escaped_target));
     }
     parts.join("; ")
+}
+
+#[cfg(windows)]
+fn resolve_git_bash_target(target: &str) -> String {
+    let path = Path::new(target);
+    let is_cmd = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"));
+    if is_cmd {
+        let sibling = path.with_extension("");
+        if sibling.is_file() {
+            return sibling.to_string_lossy().to_string();
+        }
+    }
+    target.to_string()
 }
 
 #[cfg(windows)]
@@ -594,9 +612,9 @@ fn spawn_cli_in_terminal(
             }
             "cmd" => {
                 let invocation = if let Some(args) = split_custom_cli_args(target, custom_command) {
-                    format!("call \"{}\" {}", target, args)
+                    format!("chcp 65001 >nul & call \"{}\" {}", target, args)
                 } else {
-                    format!("call \"{}\"", target)
+                    format!("chcp 65001 >nul & call \"{}\"", target)
                 };
                 let mut cmd = Command::new("cmd.exe");
                 cmd.creation_flags(CREATE_NEW_CONSOLE);
@@ -618,7 +636,8 @@ fn spawn_cli_in_terminal(
                     .ok_or_else(|| {
                         "未检测到 Git Bash (git-bash.exe)，请在快速启动设置中指定路径".to_string()
                     })?;
-                let target_posix = target.replace('\\', "/").replace('\'', "'\\''");
+                let effective_target = resolve_git_bash_target(target);
+                let target_posix = effective_target.replace('\\', "/").replace('\'', "'\\''");
                 let invocation = if let Some(args) = split_custom_cli_args(target, custom_command) {
                     format!("'{}' {}", target_posix, args)
                 } else {

@@ -97,6 +97,23 @@ pub struct MachineArchiveImportResult {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArchivedFolderStatus {
+    pub folder_path: String,
+    pub default_folder_path: String,
+    pub is_custom: bool,
+    pub archived_count: usize,
+    pub written_files: usize,
+    pub removed_files: usize,
+    pub counts_by_source: BTreeMap<String, usize>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct ArchivedFolderIndex {
+    format_version: u32,
+    managed_files: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct ArchiveManifestEntry {
     id: String,
     title: String,
@@ -475,7 +492,7 @@ impl<'a> DataService<'a> {
         let base_dir = PathBuf::from(crate::util::normalize_windows_path(raw_dir));
         if options.clean_existing && base_dir.is_dir() {
             // Safely remove only PrismStudio-managed archive entries while preserving `.git` and `.gitignore`.
-            for name in ["machines", "workspaces", "database", "conversations"] {
+            for name in ["machines", "workspaces", "archived", "database", "conversations"] {
                 let p = base_dir.join(name);
                 if p.is_dir() {
                     let _ = fs::remove_dir_all(&p);
@@ -586,24 +603,28 @@ impl<'a> DataService<'a> {
                 .collect();
             let id_short = short_stable_id(&conv.id);
 
-            // Clean per-harness + per-workspace Markdown path: `workspaces/<harness>/<workspace>/<title>__<id8>.md`
+            let md_root_seg = if conv.archived { "archived" } else { "workspaces" };
             let mut md_stem = format!("{}__{}", title_slug.trim(), id_short);
-            let mut md_key = format!("{}/{}/{}", bucket, project_slug, md_stem).to_lowercase();
+            let mut md_key =
+                format!("{}/{}/{}/{}", md_root_seg, bucket, project_slug, md_stem).to_lowercase();
             let mut dup_idx = 2usize;
             while used_md_keys.contains(&md_key) {
                 md_stem = format!("{}__{}_{}", title_slug.trim(), id_short, dup_idx);
-                md_key = format!("{}/{}/{}", bucket, project_slug, md_stem).to_lowercase();
+                md_key = format!("{}/{}/{}/{}", md_root_seg, bucket, project_slug, md_stem)
+                    .to_lowercase();
                 dup_idx += 1;
             }
             used_md_keys.insert(md_key);
 
-            // Lossless database JSON filename: `database/<harness>/<workspace>/<title>__<id8>.json`
+            // Lossless database JSON filename: `database/[archived/]<harness>/<workspace>/<title>__<id8>.json`
             let mut json_stem = format!("{}__{}", title_slug.trim(), id_short);
-            let mut json_key = format!("{}/{}/{}", bucket, project_slug, json_stem).to_lowercase();
+            let mut json_key =
+                format!("{}/{}/{}/{}", md_root_seg, bucket, project_slug, json_stem).to_lowercase();
             let mut j_dup = 2usize;
             while used_json_keys.contains(&json_key) {
                 json_stem = format!("{}__{}_{}", title_slug.trim(), id_short, j_dup);
-                json_key = format!("{}/{}/{}", bucket, project_slug, json_stem).to_lowercase();
+                json_key = format!("{}/{}/{}/{}", md_root_seg, bucket, project_slug, json_stem)
+                    .to_lowercase();
                 j_dup += 1;
             }
             used_json_keys.insert(json_key);
@@ -622,9 +643,9 @@ impl<'a> DataService<'a> {
             if write_md {
                 let md_text =
                     Self::render_archive_handoff_markdown(conv, &msgs, &machine_name, bucket);
-                let rel_md = format!("workspaces/{}/{}/{}.md", bucket, project_slug, md_stem);
+                let rel_md = format!("{}/{}/{}/{}.md", md_root_seg, bucket, project_slug, md_stem);
                 let abs_md = archive_root
-                    .join("workspaces")
+                    .join(md_root_seg)
                     .join(bucket)
                     .join(&project_slug)
                     .join(format!("{}.md", md_stem));
@@ -648,18 +669,38 @@ impl<'a> DataService<'a> {
                                     "machine_name": machine_name,
                                     "harness": bucket,
                                     "project_folder": project_slug,
+                                    "archived": conv.archived,
                                 }),
                             );
                         }
                         match serde_json::to_string_pretty(&data) {
                             Ok(json_str) => {
-                                let rel_json =
-                                    format!("database/{}/{}/{}.json", bucket, project_slug, json_stem);
-                                let abs_json = archive_root
-                                    .join("database")
-                                    .join(bucket)
-                                    .join(&project_slug)
-                                    .join(format!("{}.json", json_stem));
+                                let (rel_json, abs_json) = if conv.archived {
+                                    (
+                                        format!(
+                                            "database/archived/{}/{}/{}.json",
+                                            bucket, project_slug, json_stem
+                                        ),
+                                        archive_root
+                                            .join("database")
+                                            .join("archived")
+                                            .join(bucket)
+                                            .join(&project_slug)
+                                            .join(format!("{}.json", json_stem)),
+                                    )
+                                } else {
+                                    (
+                                        format!(
+                                            "database/{}/{}/{}.json",
+                                            bucket, project_slug, json_stem
+                                        ),
+                                        archive_root
+                                            .join("database")
+                                            .join(bucket)
+                                            .join(&project_slug)
+                                            .join(format!("{}.json", json_stem)),
+                                    )
+                                };
                                 match write_if_changed(&abs_json, json_str.as_bytes()) {
                                     Ok(true) => written_files += 1,
                                     Ok(false) => unchanged_files += 1,
@@ -692,11 +733,14 @@ impl<'a> DataService<'a> {
             });
         }
 
-        // Write per-harness and per-workspace README.md inside `workspaces/<harness>/<workspace>/`
+        // Write per-harness and per-workspace README.md inside `workspaces/<harness>/<workspace>/` (active only)
+        // and a dedicated `archived/README.md` for archived conversations.
         if write_md {
             for bucket in ["codex", "antigravity", "claude", "t3code"] {
-                let harness_items: Vec<&ArchiveManifestEntry> =
-                    entries.iter().filter(|e| e.harness == bucket).collect();
+                let harness_items: Vec<&ArchiveManifestEntry> = entries
+                    .iter()
+                    .filter(|e| !e.archived && e.harness == bucket)
+                    .collect();
                 if harness_items.is_empty() {
                     continue;
                 }
@@ -807,6 +851,51 @@ impl<'a> DataService<'a> {
                             bucket, ws_name, e
                         )),
                     }
+                }
+            }
+
+            let archived_entries: Vec<&ArchiveManifestEntry> =
+                entries.iter().filter(|e| e.archived).collect();
+            if !archived_entries.is_empty() {
+                let mut a_md = Vec::new();
+                a_md.push(format!("# 已归档会话专库 — {}", machine_name));
+                a_md.push(String::new());
+                a_md.push(format!(
+                    "> 共 **{}** 条已归档会话（已从软件活跃列表隐藏，独立存放于本 `archived/` 目录中）",
+                    archived_entries.len()
+                ));
+                a_md.push(String::new());
+                a_md.push("| 客户端 | 工作文件夹 | 对话标题 | 消息数 | 更新时间 | Markdown 文件 |".to_string());
+                a_md.push("| --- | --- | --- | ---: | --- | --- |".to_string());
+                for item in &archived_entries {
+                    let title_cell = escape_md_table_cell(&item.title);
+                    let updated_short = item
+                        .updated_at
+                        .get(0..16)
+                        .unwrap_or(&item.updated_at)
+                        .replace('T', " ");
+                    let link_cell = item
+                        .markdown_path
+                        .as_deref()
+                        .and_then(|p| p.strip_prefix("archived/"))
+                        .map(|sub_rel| format!("[打开 / 复制 MD]({})", encode_markdown_link_path(sub_rel)))
+                        .unwrap_or_else(|| "—".to_string());
+                    a_md.push(format!(
+                        "| {} | `{}` | {} | {} | {} | {} |",
+                        harness_display_name(&item.harness),
+                        escape_md_table_cell(&item.project_folder),
+                        title_cell,
+                        item.message_count,
+                        updated_short,
+                        link_cell
+                    ));
+                }
+                a_md.push(String::new());
+                let a_readme_path = archive_root.join("archived").join("README.md");
+                match write_if_changed(&a_readme_path, a_md.join("\n").as_bytes()) {
+                    Ok(true) => written_files += 1,
+                    Ok(false) => unchanged_files += 1,
+                    Err(e) => warnings.push(format!("写入 archived/README.md 失败：{}", e)),
                 }
             }
         }
@@ -1097,6 +1186,10 @@ impl<'a> DataService<'a> {
                 _ => "archive_codex",
             };
 
+            let is_archived = conv_obj
+                .get("archived")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             match repo.sync_import_conversation(
                 title,
                 source_type,
@@ -1106,7 +1199,10 @@ impl<'a> DataService<'a> {
                 project_path,
                 source_kind,
             ) {
-                Ok((_id, inserted, created, title_updated)) => {
+                Ok((imported_id, inserted, created, title_updated)) => {
+                    if is_archived {
+                        let _ = repo.set_archived(&imported_id, true);
+                    }
                     conversation_count += 1;
                     if created {
                         new_conversation_count += 1;
@@ -1131,6 +1227,222 @@ impl<'a> DataService<'a> {
             message_count,
             skipped_count,
             warnings,
+        })
+    }
+
+    /// Synchronizes all archived conversations (`archived = 1`) into a dedicated local folder
+    /// organized by `<harness>/<project>/<title>__<id8>.{md,json}` with a top-level `README.md`.
+    /// Tracks PrismStudio-managed files in `.prism-archived-index.json` so unarchived/deleted
+    /// entries are pruned safely without ever touching user-created files.
+    pub fn sync_archived_conversations_folder(
+        &self,
+        target_dir: &Path,
+        default_dir: &Path,
+        is_custom: bool,
+    ) -> Result<ArchivedFolderStatus, String> {
+        fs::create_dir_all(target_dir)
+            .map_err(|e| format!("创建归档会话目录失败（{}）：{}", target_dir.display(), e))?;
+
+        let repo = Repository::new(self.db);
+        let mut archived_convs = repo
+            .list_conversations(true, None)
+            .map_err(|e| format!("读取已归档会话失败：{}", e))?;
+        archived_convs.sort_by(|a, b| {
+            canonical_harness_bucket(&a.source_kind)
+                .cmp(canonical_harness_bucket(&b.source_kind))
+                .then_with(|| {
+                    project_folder_slug(a.project_path.as_deref())
+                        .to_lowercase()
+                        .cmp(&project_folder_slug(b.project_path.as_deref()).to_lowercase())
+                })
+                .then_with(|| b.updated_at.cmp(&a.updated_at))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+
+        let machine_name = detect_machine_name();
+        let mut counts_by_source: BTreeMap<String, usize> = BTreeMap::new();
+        for key in ["antigravity", "codex", "claude", "t3code"] {
+            counts_by_source.insert(key.to_string(), 0);
+        }
+
+        let mut current_managed: HashSet<String> = HashSet::new();
+        let mut used_stems: HashSet<String> = HashSet::new();
+        let mut written_files = 0usize;
+        let mut readme_rows: Vec<(String, String, String, usize, String, String)> = Vec::new();
+
+        for conv in &archived_convs {
+            let bucket = canonical_harness_bucket(&conv.source_kind);
+            *counts_by_source.entry(bucket.to_string()).or_insert(0) += 1;
+            let project_slug = project_folder_slug(conv.project_path.as_deref());
+            let title_slug: String = sanitize_file_name(&conv.title, "conversation")
+                .chars()
+                .take(64)
+                .collect();
+            let id_short = short_stable_id(&conv.id);
+
+            let mut stem = format!("{}__{}", title_slug.trim(), id_short);
+            let mut key = format!("{}/{}/{}", bucket, project_slug, stem).to_lowercase();
+            let mut dup = 2usize;
+            while used_stems.contains(&key) {
+                stem = format!("{}__{}_{}", title_slug.trim(), id_short, dup);
+                key = format!("{}/{}/{}", bucket, project_slug, stem).to_lowercase();
+                dup += 1;
+            }
+            used_stems.insert(key);
+
+            let msgs = repo
+                .load_active_path_or_chronological(&conv.id)
+                .unwrap_or_default();
+            let msg_count = msgs.len();
+
+            let rel_md = format!("{}/{}/{}.md", bucket, project_slug, stem);
+            let abs_md = target_dir
+                .join(bucket)
+                .join(&project_slug)
+                .join(format!("{}.md", stem));
+            let md_text =
+                Self::render_archive_handoff_markdown(conv, &msgs, &machine_name, bucket);
+            if write_if_changed(&abs_md, md_text.as_bytes())? {
+                written_files += 1;
+            }
+            current_managed.insert(rel_md.clone());
+
+            if let Ok(mut data) = repo.export_conversation(&conv.id) {
+                if let Some(obj) = data.as_object_mut() {
+                    obj.insert(
+                        "archive_meta".to_string(),
+                        serde_json::json!({
+                            "format_version": 4,
+                            "machine_name": machine_name,
+                            "harness": bucket,
+                            "project_folder": project_slug,
+                            "archived": true,
+                        }),
+                    );
+                }
+                if let Ok(json_str) = serde_json::to_string_pretty(&data) {
+                    let rel_json = format!("{}/{}/{}.json", bucket, project_slug, stem);
+                    let abs_json = target_dir
+                        .join(bucket)
+                        .join(&project_slug)
+                        .join(format!("{}.json", stem));
+                    if write_if_changed(&abs_json, json_str.as_bytes())? {
+                        written_files += 1;
+                    }
+                    current_managed.insert(rel_json);
+                }
+            }
+
+            let updated_short = conv
+                .updated_at
+                .with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M")
+                .to_string();
+            readme_rows.push((
+                bucket.to_string(),
+                project_slug,
+                conv.title.clone(),
+                msg_count,
+                updated_short,
+                rel_md,
+            ));
+        }
+
+        // Write top-level human-readable README.md index
+        let mut readme = Vec::new();
+        readme.push("# 已归档 AI 会话专库（PrismStudio）".to_string());
+        readme.push(String::new());
+        readme.push(format!(
+            "> 本文件夹用于独立存放已归档的 AI 会话，使其不再占用软件主界面列表。当前共收录 **{}** 条已归档会话（Antigravity: {} · Codex: {} · Claude Code: {} · T3 Code: {}）。",
+            archived_convs.len(),
+            counts_by_source.get("antigravity").copied().unwrap_or(0),
+            counts_by_source.get("codex").copied().unwrap_or(0),
+            counts_by_source.get("claude").copied().unwrap_or(0),
+            counts_by_source.get("t3code").copied().unwrap_or(0),
+        ));
+        readme.push(String::new());
+        if readme_rows.is_empty() {
+            readme.push("当前暂无已归档的会话。".to_string());
+        } else {
+            readme.push("| 客户端 | 项目文件夹 | 会话标题 | 消息数 | 更新时间 | Markdown 文件 |".to_string());
+            readme.push("| --- | --- | --- | ---: | --- | --- |".to_string());
+            for (bucket, project, title, msg_count, updated_short, rel_md) in &readme_rows {
+                readme.push(format!(
+                    "| {} | `{}` | {} | {} | {} | [打开 MD]({}) |",
+                    harness_display_name(bucket),
+                    escape_md_table_cell(project),
+                    escape_md_table_cell(title),
+                    msg_count,
+                    updated_short,
+                    encode_markdown_link_path(rel_md)
+                ));
+            }
+        }
+        readme.push(String::new());
+
+        if write_if_changed(&target_dir.join("README.md"), readme.join("\n").as_bytes())? {
+            written_files += 1;
+        }
+
+        // Prune stale PrismStudio-managed files that were unarchived or deleted
+        let index_path = target_dir.join(".prism-archived-index.json");
+        let prev_index: ArchivedFolderIndex = fs::read_to_string(&index_path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+
+        let mut removed_files = 0usize;
+        for old_rel in &prev_index.managed_files {
+            if current_managed.contains(old_rel) {
+                continue;
+            }
+            if old_rel.contains("..") || old_rel.starts_with('/') || old_rel.starts_with('\\') {
+                continue;
+            }
+            let mut abs_old = target_dir.to_path_buf();
+            for seg in old_rel.split('/') {
+                if !seg.is_empty() {
+                    abs_old.push(seg);
+                }
+            }
+            if abs_old.is_file() && fs::remove_file(&abs_old).is_ok() {
+                removed_files += 1;
+                let mut cur_parent = abs_old.parent().map(Path::to_path_buf);
+                while let Some(dir) = cur_parent {
+                    if dir == target_dir {
+                        break;
+                    }
+                    let is_empty = fs::read_dir(&dir)
+                        .map(|mut rd| rd.next().is_none())
+                        .unwrap_or(false);
+                    if is_empty {
+                        let _ = fs::remove_dir(&dir);
+                        cur_parent = dir.parent().map(Path::to_path_buf);
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+
+        let mut managed_sorted: Vec<String> = current_managed.into_iter().collect();
+        managed_sorted.sort();
+        let new_index = ArchivedFolderIndex {
+            format_version: 1,
+            managed_files: managed_sorted,
+        };
+        if let Ok(index_json) = serde_json::to_string_pretty(&new_index) {
+            let _ = write_if_changed(&index_path, index_json.as_bytes());
+        }
+
+        Ok(ArchivedFolderStatus {
+            folder_path: target_dir.to_string_lossy().to_string(),
+            default_folder_path: default_dir.to_string_lossy().to_string(),
+            is_custom,
+            archived_count: archived_convs.len(),
+            written_files,
+            removed_files,
+            counts_by_source,
         })
     }
 }
@@ -1683,5 +1995,85 @@ mod tests {
         assert!(export_dir.join("会话测试 2.md").exists());
 
         let _ = fs::remove_dir_all(temp_dir);
+    }
+
+    #[test]
+    fn test_sync_archived_conversations_folder_lifecycle() {
+        let temp_dir = std::env::temp_dir().join(format!("cv_arch_folder_{}", uuid::Uuid::new_v4()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+
+        let db = Arc::new(Database::new(&temp_dir.join("vault.db"), &temp_dir.join("backups")).unwrap());
+        let repo = Repository::new(&db);
+
+        let msgs = vec![ImportedMessagePayload {
+            role: "user".into(),
+            content: "已归档会话测试内容".into(),
+            external_id: "u1".into(),
+            parent_external_id: None,
+            created_at: None,
+        }];
+        let (active_id, _, _, _) = repo
+            .sync_import_conversation(
+                "活跃会话",
+                "antigravity_transcript",
+                "ag-active",
+                &msgs,
+                Some("u1"),
+                Some(r"D:\proj\ParticleTwin"),
+                "antigravity",
+            )
+            .unwrap();
+        let (archived_id, _, _, _) = repo
+            .sync_import_conversation(
+                "Particle Twin v2 归档",
+                "antigravity_transcript",
+                "ag-archived",
+                &msgs,
+                Some("u1"),
+                Some(r"D:\proj\ParticleTwin"),
+                "antigravity",
+            )
+            .unwrap();
+        repo.set_archived(&archived_id, true).unwrap();
+
+        let folder = temp_dir.join("archived-conversations");
+        fs::create_dir_all(&folder).unwrap();
+        // Place a user-owned note to ensure sync never removes unmanaged files
+        let user_note = folder.join("my-custom-note.txt");
+        fs::write(&user_note, "keep me").unwrap();
+
+        let service = DataService::new(&db);
+        let status = service
+            .sync_archived_conversations_folder(&folder, &folder, false)
+            .unwrap();
+        assert_eq!(status.archived_count, 1);
+        assert_eq!(status.counts_by_source.get("antigravity"), Some(&1));
+        assert!(folder.join("README.md").is_file());
+        let readme = fs::read_to_string(folder.join("README.md")).unwrap();
+        assert!(readme.contains("Particle Twin v2 归档"));
+        assert!(!readme.contains("活跃会话"));
+        assert!(folder.join("antigravity").join("ParticleTwin").is_dir());
+        assert!(user_note.is_file());
+
+        // Second sync is incremental (0 new writes)
+        let status2 = service
+            .sync_archived_conversations_folder(&folder, &folder, false)
+            .unwrap();
+        assert_eq!(status2.written_files, 0);
+        assert_eq!(status2.removed_files, 0);
+
+        // Unarchive -> managed files removed cleanly while user_note stays intact
+        repo.set_archived(&archived_id, false).unwrap();
+        let status3 = service
+            .sync_archived_conversations_folder(&folder, &folder, false)
+            .unwrap();
+        assert_eq!(status3.archived_count, 0);
+        assert_eq!(status3.removed_files, 2);
+        assert!(!folder.join("antigravity").exists());
+        assert!(user_note.is_file());
+        let _ = active_id;
+
+        let _ = fs::remove_dir_all(&temp_dir);
     }
 }

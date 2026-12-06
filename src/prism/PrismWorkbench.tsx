@@ -63,6 +63,17 @@ import type {
   WorkspaceSearchHit,
 } from '@/types';
 import {
+  computeKeybindingOverrides,
+  formatShortcutLabel,
+  isShortcutCaptureActive,
+  loadResolvedKeybindings,
+  loadStoredKeybindingOverrides,
+  matchesShortcut,
+  saveKeybindingOverrides,
+  subscribeKeybindings,
+  type ResolvedKeybindings,
+} from '@app/utils/keybindings';
+import {
   countMultiRootFiles,
   createEmptyWorkspaceSession,
   findMatchingMountedRoot,
@@ -81,6 +92,10 @@ const LazyCodeEditorPane = React.lazy(
   () => import('@/components/CodeEditorPane')
 );
 const LazyPdfPane = React.lazy(() => import('@/components/PdfPane'));
+const LazyOfficePane = React.lazy(() => import('@/components/OfficePane'));
+const LazyVideoPane = React.lazy(() => import('@/components/VideoPane'));
+const LazyModel3DPane = React.lazy(() => import('@/components/Model3DPane'));
+const LazyCsvPreviewPane = React.lazy(() => import('@/components/CsvPreviewPane'));
 
 const DEFAULT_PREFS: UserPreferences = {
   theme: 'light',
@@ -185,6 +200,9 @@ export const PrismWorkbench: React.FC<PrismWorkbenchProps> = ({
   const [assetBaseUrl, setAssetBaseUrl] = useState('');
   const [isPortable, setIsPortable] = useState(false);
   const [prefs, setPrefs] = useState<UserPreferences>(DEFAULT_PREFS);
+  const [keybindings, setKeybindings] = useState<ResolvedKeybindings>(() =>
+    loadResolvedKeybindings()
+  );
   const [runtimes, setRuntimes] = useState<RuntimeProfile[]>([]);
 
   const [sidebarOpen, setSidebarOpen] = useState(true);
@@ -241,6 +259,7 @@ export const PrismWorkbench: React.FC<PrismWorkbenchProps> = ({
   const [openingWorkspacePath, setOpeningWorkspacePath] = useState<string | null>(
     null
   );
+  const [isDragOver, setIsDragOver] = useState<boolean>(false);
   const [workspaceNotice, setWorkspaceNotice] = useState<{
     kind: 'error' | 'info';
     text: string;
@@ -416,12 +435,21 @@ export const PrismWorkbench: React.FC<PrismWorkbenchProps> = ({
     [persistPrefs]
   );
 
-  // Sync savedWorkspaces & activeWorkspaceId whenever session structure changes after bootstrap
+  // Sync savedWorkspaces (incl. open tabs & split layout) & activeWorkspaceId whenever session structure changes after bootstrap
   const workspacePersistSignature = useMemo(() => {
     const slim: SavedWorkspaceSession[] = workspaces.map((ws) => ({
       id: ws.id,
       name: ws.name ?? null,
       rootPaths: ws.rootPaths,
+      leftTabPaths: ws.leftTabs.filter((t) => !t.isScratchpad).map((t) => t.path),
+      leftActivePath:
+        ws.leftTabs.find((t) => t.id === ws.leftActiveId && !t.isScratchpad)?.path ??
+        null,
+      rightTabPaths: ws.rightTabs.filter((t) => !t.isScratchpad).map((t) => t.path),
+      rightActivePath:
+        ws.rightTabs.find((t) => t.id === ws.rightActiveId && !t.isScratchpad)?.path ??
+        null,
+      splitMode: ws.splitMode,
     }));
     return JSON.stringify({ slim, activeId: activeWorkspace.id });
   }, [workspaces, activeWorkspace.id]);
@@ -433,6 +461,15 @@ export const PrismWorkbench: React.FC<PrismWorkbenchProps> = ({
         id: ws.id,
         name: ws.name ?? null,
         rootPaths: ws.rootPaths,
+        leftTabPaths: ws.leftTabs.filter((t) => !t.isScratchpad).map((t) => t.path),
+        leftActivePath:
+          ws.leftTabs.find((t) => t.id === ws.leftActiveId && !t.isScratchpad)?.path ??
+          null,
+        rightTabPaths: ws.rightTabs.filter((t) => !t.isScratchpad).map((t) => t.path),
+        rightActivePath:
+          ws.rightTabs.find((t) => t.id === ws.rightActiveId && !t.isScratchpad)?.path ??
+          null,
+        splitMode: ws.splitMode,
       })
     );
     const primaryActiveRoot =
@@ -1524,10 +1561,54 @@ export const PrismWorkbench: React.FC<PrismWorkbenchProps> = ({
       if (boot.preferences?.theme) {
         onSyncBootTheme(boot.preferences.theme);
       }
+      if (
+        boot.preferences?.keybindings &&
+        Object.keys(boot.preferences.keybindings).length > 0 &&
+        Object.keys(loadStoredKeybindingOverrides()).length === 0
+      ) {
+        const hydratedKb = saveKeybindingOverrides(boot.preferences.keybindings, true);
+        setKeybindings(hydratedKb);
+      }
+      window.dispatchEvent(
+        new CustomEvent('prism://reading-prefs-synced', {
+          detail: {
+            fontSize: boot.preferences.fontSize,
+            contentWidth: boot.preferences.contentWidth,
+            restoreTabsOnStartup: boot.preferences.restoreTabsOnStartup ?? true,
+            closeToTray: boot.preferences.closeToTray ?? true,
+          },
+        })
+      );
       setRuntimes(boot.runtimes || []);
 
       const savedList = boot.preferences.savedWorkspaces || [];
+      const shouldRestoreTabs = boot.preferences.restoreTabsOnStartup !== false;
       let restoredAny = false;
+
+      const hydrateSavedTabs = async (paths: string[] | undefined): Promise<OpenTab[]> => {
+        if (!shouldRestoreTabs || !paths || paths.length === 0) return [];
+        const unique = paths.slice(0, 16);
+        const inspected = await Promise.all(
+          unique.map(async (fp) => {
+            try {
+              const desc = await inspectPath(fp);
+              if (!desc || desc.kind === 'folder') return null;
+              return {
+                id: desc.path,
+                name: desc.name,
+                path: desc.path,
+                slashPath: desc.slashPath,
+                kind: desc.kind,
+                language: desc.language || undefined,
+                sizeBytes: desc.sizeBytes,
+              } as OpenTab;
+            } catch {
+              return null;
+            }
+          })
+        );
+        return inspected.filter((t): t is OpenTab => t !== null);
+      };
 
       if (savedList.length > 0) {
         const hydratedResults = await Promise.all(
@@ -1554,11 +1635,28 @@ export const PrismWorkbench: React.FC<PrismWorkbenchProps> = ({
             );
 
             if (validPairs.length > 0 || savedList.length === 1) {
+              const [leftTabs, rightTabs] = await Promise.all([
+                hydrateSavedTabs(saved.leftTabPaths),
+                hydrateSavedTabs(saved.rightTabPaths),
+              ]);
+              const leftActiveId =
+                leftTabs.find((t) => pathsEqual(t.path, saved.leftActivePath))?.id ??
+                leftTabs[0]?.id ??
+                null;
+              const rightActiveId =
+                rightTabs.find((t) => pathsEqual(t.path, saved.rightActivePath))?.id ??
+                rightTabs[0]?.id ??
+                null;
               return {
                 ...createEmptyWorkspaceSession(i, saved.id),
                 name: saved.name ?? undefined,
                 rootPaths: validPairs.map((v) => v.path),
                 rootTrees: validPairs.map((v) => v.tree),
+                leftTabs,
+                leftActiveId,
+                rightTabs,
+                rightActiveId,
+                splitMode: Boolean(saved.splitMode && rightTabs.length > 0),
               } as WorkspaceSession;
             }
             return null;
@@ -1843,12 +1941,103 @@ export const PrismWorkbench: React.FC<PrismWorkbenchProps> = ({
     }
   }, [activeFocusedTab]);
 
-  // Global IDE & Multi-Workspace Keyboard Shortcuts
+  // Sync keybindings & reading preferences bidirectionally with Settings Center
+  useEffect(() => {
+    const unsub = subscribeKeybindings((next) => {
+      setKeybindings(next);
+      const overrides = computeKeybindingOverrides(next);
+      persistPrefs((prev) => ({ ...prev, keybindings: overrides }));
+    });
+    const onSetReadingPrefs = (e: Event) => {
+      const detail = (
+        e as CustomEvent<{
+          fontSize?: number;
+          contentWidth?: UserPreferences['contentWidth'];
+          restoreTabsOnStartup?: boolean;
+        }>
+      ).detail;
+      if (!detail) return;
+      persistPrefs((prev) => ({
+        ...prev,
+        fontSize:
+          typeof detail.fontSize === 'number'
+            ? Math.min(26, Math.max(12, detail.fontSize))
+            : prev.fontSize,
+        contentWidth: detail.contentWidth ?? prev.contentWidth,
+        restoreTabsOnStartup:
+          typeof detail.restoreTabsOnStartup === 'boolean'
+            ? detail.restoreTabsOnStartup
+            : prev.restoreTabsOnStartup,
+      }));
+    };
+    window.addEventListener('prism://set-reading-prefs', onSetReadingPrefs);
+    return () => {
+      unsub();
+      window.removeEventListener('prism://set-reading-prefs', onSetReadingPrefs);
+    };
+  }, [persistPrefs]);
+
+  useEffect(() => {
+    window.dispatchEvent(
+      new CustomEvent('prism://reading-prefs-synced', {
+        detail: { fontSize: prefs.fontSize, contentWidth: prefs.contentWidth },
+      })
+    );
+  }, [prefs.fontSize, prefs.contentWidth]);
+
+  // Native Tauri Drag & Drop for opening dropped files or folders directly
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let mounted = true;
+    let unlisten: (() => void) | null = null;
+    void getCurrentWebview()
+      .onDragDropEvent(async (event) => {
+        if (!mounted) return;
+        if (event.payload.type === 'enter' || event.payload.type === 'over') {
+          setIsDragOver(true);
+        } else if (event.payload.type === 'leave') {
+          setIsDragOver(false);
+        } else if (event.payload.type === 'drop') {
+          setIsDragOver(false);
+          const droppedPaths = event.payload.paths || [];
+          for (const rawPath of droppedPaths) {
+            try {
+              const desc = await inspectPath(rawPath);
+              if (!desc) continue;
+              if (desc.kind === 'folder') {
+                const cur = workspacesRef.current.find(
+                  (w) => w.id === activeWorkspaceIdRef.current
+                );
+                if (cur && cur.rootPaths.length === 0) {
+                  await replacePrimaryFolder(desc.path, false);
+                } else {
+                  await appendParallelFolder(desc.path);
+                }
+              } else {
+                await openArbitraryLocalPath(desc.path, false);
+              }
+            } catch {
+              // Ignore invalid dropped paths
+            }
+          }
+        }
+      })
+      .then((fn) => {
+        if (mounted) unlisten = fn;
+        else fn();
+      })
+      .catch(() => {});
+    return () => {
+      mounted = false;
+      unlisten?.();
+    };
+  }, [appendParallelFolder, openArbitraryLocalPath, replacePrimaryFolder]);
+
+  // Global IDE & Multi-Workspace Keyboard Shortcuts (live-bound to customizable keybindings)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (!isVisibleRef.current) return;
+      if (!isVisibleRef.current || isShortcutCaptureActive()) return;
       const mod = e.ctrlKey || e.metaKey;
-      const key = e.key.toLowerCase();
 
       // Alt+1..9: 0ms jump to Workspace Session 1..9
       if (e.altKey && !mod && !e.shiftKey && /^[1-9]$/.test(e.key)) {
@@ -1860,52 +2049,72 @@ export const PrismWorkbench: React.FC<PrismWorkbenchProps> = ({
         return;
       }
 
-      // Ctrl+Alt+Left / Right: Prev / Next Workspace Session
-      if (
-        mod &&
-        e.altKey &&
-        (e.key === 'ArrowLeft' || e.key === 'ArrowRight')
-      ) {
+      if (matchesShortcut(e, keybindings['prev-workspace'])) {
         const list = workspacesRef.current;
         if (list.length > 1) {
           e.preventDefault();
           const curIdx = list.findIndex(
             (w) => w.id === activeWorkspaceIdRef.current
           );
-          const step = e.key === 'ArrowRight' ? 1 : -1;
-          const nextIdx = (curIdx + step + list.length) % list.length;
+          const nextIdx = (curIdx - 1 + list.length) % list.length;
           setActiveWorkspaceId(list[nextIdx].id);
         }
         return;
       }
 
-      if (mod && key === 'p') {
+      if (matchesShortcut(e, keybindings['next-workspace'])) {
+        const list = workspacesRef.current;
+        if (list.length > 1) {
+          e.preventDefault();
+          const curIdx = list.findIndex(
+            (w) => w.id === activeWorkspaceIdRef.current
+          );
+          const nextIdx = (curIdx + 1) % list.length;
+          setActiveWorkspaceId(list[nextIdx].id);
+        }
+        return;
+      }
+
+      if (matchesShortcut(e, keybindings['command-palette'])) {
         e.preventDefault();
-        setQuickOpen({ open: true, mode: e.shiftKey ? 'commands' : 'files' });
-      } else if (mod && e.shiftKey && key === 'f') {
+        setQuickOpen({ open: true, mode: 'commands' });
+      } else if (matchesShortcut(e, keybindings['quick-open-files'])) {
+        e.preventDefault();
+        setQuickOpen({ open: true, mode: 'files' });
+      } else if (matchesShortcut(e, keybindings['fulltext-search'])) {
         e.preventDefault();
         setSidebarOpen(true);
         setSidebarMode('search');
-      } else if (mod && e.shiftKey && key === 'a') {
+      } else if (matchesShortcut(e, keybindings['toggle-ai-sidebar'])) {
         e.preventDefault();
         setSidebarOpen(true);
         setSidebarMode('ai-sessions');
-      } else if (mod && !e.shiftKey && !e.altKey && key === 'b') {
+      } else if (matchesShortcut(e, keybindings['toggle-sidebar'])) {
         e.preventDefault();
         setSidebarOpen((v) => !v);
-      } else if (mod && e.shiftKey && !e.altKey && key === 'o') {
+      } else if (matchesShortcut(e, keybindings['toggle-split'])) {
+        e.preventDefault();
+        updateActiveWorkspace((ws) => ({
+          ...ws,
+          splitMode: !ws.splitMode,
+          focusedPane: !ws.splitMode ? ws.focusedPane : 'left',
+        }));
+      } else if (matchesShortcut(e, keybindings['toggle-outline'])) {
+        e.preventDefault();
+        setTocOpen((v) => !v);
+      } else if (matchesShortcut(e, keybindings['new-workspace-folder'])) {
         e.preventDefault();
         void handlePickFolderInNewWorkspace();
-      } else if (mod && !e.shiftKey && e.altKey && key === 'o') {
+      } else if (matchesShortcut(e, keybindings['append-parallel-folder'])) {
         e.preventDefault();
         void handlePickParallelFolder();
-      } else if (mod && !e.shiftKey && !e.altKey && key === 'o') {
+      } else if (matchesShortcut(e, keybindings['open-file'])) {
         e.preventDefault();
         void handlePickFile();
-      } else if (mod && !e.shiftKey && !e.altKey && key === 'n') {
+      } else if (matchesShortcut(e, keybindings['new-scratchpad'])) {
         e.preventDefault();
         handleNewScratchpad();
-      } else if (mod && !e.shiftKey && key === 'w') {
+      } else if (matchesShortcut(e, keybindings['close-tab'])) {
         if (activeFocusedTab) {
           e.preventDefault();
           closeTab(
@@ -1936,16 +2145,16 @@ export const PrismWorkbench: React.FC<PrismWorkbenchProps> = ({
               : { ...ws, leftActiveId: nextId }
           );
         }
-      } else if (mod && e.key === '`') {
+      } else if (matchesShortcut(e, keybindings['toggle-console'])) {
         e.preventDefault();
         setConsoleOpen((v) => !v);
-      } else if (mod && (e.key === '=' || e.key === '+')) {
+      } else if (matchesShortcut(e, keybindings['zoom-in'])) {
         e.preventDefault();
         adjustFontSize(1);
-      } else if (mod && e.key === '-') {
+      } else if (matchesShortcut(e, keybindings['zoom-out'])) {
         e.preventDefault();
         adjustFontSize(-1);
-      } else if (mod && e.key === '0') {
+      } else if (matchesShortcut(e, keybindings['zoom-reset'])) {
         e.preventDefault();
         resetFontSize();
       }
@@ -1966,6 +2175,7 @@ export const PrismWorkbench: React.FC<PrismWorkbenchProps> = ({
     handlePickFile,
     handlePickFolderInNewWorkspace,
     handlePickParallelFolder,
+    keybindings,
     resetFontSize,
     updateActiveWorkspace,
   ]);
@@ -2054,19 +2264,22 @@ export const PrismWorkbench: React.FC<PrismWorkbenchProps> = ({
 
   // Command Palette Commands (including Multi-Workspace & Multi-Root commands)
   const paletteCommands: CommandItem[] = useMemo(() => {
+    const sc = (id: keyof ResolvedKeybindings) =>
+      keybindings[id] ? formatShortcutLabel(keybindings[id]) : undefined;
+
     const base: CommandItem[] = [
       {
         id: 'new-workspace-folder',
         category: '多工作空间',
         label: '在新工作空间中打开文件夹（保留当前空间与标签）...',
-        shortcut: 'Ctrl+Shift+O',
+        shortcut: sc('new-workspace-folder'),
         action: () => void handlePickFolderInNewWorkspace(),
       },
       {
         id: 'append-parallel-folder',
         category: '多工作空间',
         label: '向当前工作空间追加并列文件夹（左侧同时展示多目录）...',
-        shortcut: 'Ctrl+Alt+O',
+        shortcut: sc('append-parallel-folder'),
         action: () => void handlePickParallelFolder(),
       },
       {
@@ -2079,7 +2292,7 @@ export const PrismWorkbench: React.FC<PrismWorkbenchProps> = ({
         id: 'new-python',
         category: '代码',
         label: '新建轻量 Python 实验代码页',
-        shortcut: 'Ctrl+N',
+        shortcut: sc('new-scratchpad'),
         action: () => handleNewScratchpad('python'),
       },
       {
@@ -2091,25 +2304,34 @@ export const PrismWorkbench: React.FC<PrismWorkbenchProps> = ({
       {
         id: 'open-file',
         category: '文件',
-        label: '打开本地文件 (MD / PDF / 代码)...',
-        shortcut: 'Ctrl+O',
+        label: '打开本地文件 (Office / PDF / MD / 代码)...',
+        shortcut: sc('open-file'),
         action: () => void handlePickFile(),
       },
       {
         id: 'search-workspace',
         category: '搜索',
         label: '跨所有挂载路径全文检索代码与文档',
-        shortcut: 'Ctrl+Shift+F',
+        shortcut: sc('fulltext-search'),
         action: () => {
           setSidebarOpen(true);
           setSidebarMode('search');
         },
       },
       {
+        id: 'open-git-panel',
+        category: 'Git 版本控制',
+        label: '查看当前工作区 Git 变更、Diff 对比与快捷提交',
+        action: () => {
+          setSidebarOpen(true);
+          setSidebarMode('git');
+        },
+      },
+      {
         id: 'open-ai-sessions',
         category: 'AI 联动',
         label: '查看并研读当前空间关联的 AI 历史会话 (Context Vault)',
-        shortcut: 'Ctrl+Shift+A',
+        shortcut: sc('toggle-ai-sidebar'),
         action: () => {
           setSidebarOpen(true);
           setSidebarMode('ai-sessions');
@@ -2129,6 +2351,7 @@ export const PrismWorkbench: React.FC<PrismWorkbenchProps> = ({
         label: activeWorkspace.splitMode
           ? '关闭双栏对照视图'
           : '开启左右双栏对照视图',
+        shortcut: sc('toggle-split'),
         action: () => {
           updateActiveWorkspace((ws) => ({
             ...ws,
@@ -2143,13 +2366,14 @@ export const PrismWorkbench: React.FC<PrismWorkbenchProps> = ({
         label: consoleOpen
           ? '收起底部运行与命令控制台'
           : '展开底部运行与命令控制台',
-        shortcut: 'Ctrl+`',
+        shortcut: sc('toggle-console'),
         action: () => setConsoleOpen((v) => !v),
       },
       {
         id: 'toggle-outline',
         category: '视图',
         label: tocOpen ? '隐藏右侧大纲面板' : '显示右侧大纲面板',
+        shortcut: sc('toggle-outline'),
         action: () => setTocOpen((v) => !v),
       },
       {
@@ -2183,8 +2407,21 @@ export const PrismWorkbench: React.FC<PrismWorkbenchProps> = ({
         id: 'zoom-reset',
         category: '视图',
         label: '重置字体与界面缩放为 100%',
-        shortcut: 'Ctrl+0',
+        shortcut: sc('zoom-reset'),
         action: resetFontSize,
+      },
+      {
+        id: 'open-settings',
+        category: '系统',
+        label: '打开应用设置与快捷键自定义',
+        shortcut: sc('open-settings'),
+        action: () => {
+          window.dispatchEvent(
+            new CustomEvent('prism://open-settings', {
+              detail: { tab: 'shortcuts' },
+            })
+          );
+        },
       },
       {
         id: 'toggle-autostart',
@@ -2219,6 +2456,7 @@ export const PrismWorkbench: React.FC<PrismWorkbenchProps> = ({
     handlePickFolderInNewWorkspace,
     handlePickParallelFolder,
     handlePickPrimaryFolder,
+    keybindings,
     persistPrefs,
     resetFontSize,
     tocOpen,
@@ -2372,6 +2610,69 @@ export const PrismWorkbench: React.FC<PrismWorkbenchProps> = ({
               sizeBytes={tab.sizeBytes}
               assetBaseUrl={assetBaseUrl}
             />
+          ) : tab.kind === 'video' ? (
+            <Suspense
+              fallback={
+                <div
+                  className="p-8 text-xs"
+                  style={{ color: 'var(--dp-text-muted)' }}
+                >
+                  正在初始化视频与动画播放器...
+                </div>
+              }
+            >
+              <LazyVideoPane
+                filePath={tab.path}
+                slashPath={tab.slashPath}
+                name={tab.name}
+                language={tab.language}
+                sizeBytes={tab.sizeBytes}
+                assetBaseUrl={assetBaseUrl}
+              />
+            </Suspense>
+          ) : tab.kind === 'model3d' ? (
+            <Suspense
+              fallback={
+                <div
+                  className="p-8 text-xs"
+                  style={{ color: 'var(--dp-text-muted)' }}
+                >
+                  正在初始化 3D 几何模型查看器...
+                </div>
+              }
+            >
+              <LazyModel3DPane
+                filePath={tab.path}
+                slashPath={tab.slashPath}
+                name={tab.name}
+                language={tab.language}
+                sizeBytes={tab.sizeBytes}
+                assetBaseUrl={assetBaseUrl}
+              />
+            </Suspense>
+          ) : tab.kind === 'office' ? (
+            <Suspense
+              fallback={
+                <div
+                  className="p-8 text-xs"
+                  style={{ color: 'var(--dp-text-muted)' }}
+                >
+                  正在初始化 Office 办公文档预览引擎...
+                </div>
+              }
+            >
+              <LazyOfficePane
+                filePath={tab.path}
+                name={tab.name}
+                language={tab.language}
+                sizeBytes={tab.sizeBytes}
+                assetBaseUrl={assetBaseUrl}
+                isActive={isPaneFocusedAndActive}
+                onOpenGeneratedMarkdown={(params) =>
+                  handleOpenGeneratedMarkdown(ws.id, paneSide, params)
+                }
+              />
+            </Suspense>
           ) : tab.kind === 'file' ||
             (tab.kind === 'code' &&
               !tab.isScratchpad &&
@@ -2394,6 +2695,33 @@ export const PrismWorkbench: React.FC<PrismWorkbenchProps> = ({
                   : undefined
               }
             />
+          ) : tab.kind === 'code' &&
+            !tab.isScratchpad &&
+            (tab.language === 'csv' ||
+              tab.name.toLowerCase().endsWith('.csv') ||
+              tab.name.toLowerCase().endsWith('.tsv')) &&
+            !forceEditorTabIds[tab.id] ? (
+            <Suspense
+              fallback={
+                <div
+                  className="p-8 text-xs"
+                  style={{ color: 'var(--dp-text-muted)' }}
+                >
+                  正在加载 CSV 表格与图表分析器...
+                </div>
+              }
+            >
+              <LazyCsvPreviewPane
+                filePath={tab.path}
+                name={tab.name}
+                onSwitchToCodeEditor={() =>
+                  setForceEditorTabIds((prev) => ({
+                    ...prev,
+                    [tab.id]: true,
+                  }))
+                }
+              />
+            </Suspense>
           ) : tab.kind === 'code' ? (
             <Suspense
               fallback={
@@ -2498,6 +2826,16 @@ export const PrismWorkbench: React.FC<PrismWorkbenchProps> = ({
 
   return (
     <div className="h-full w-full flex flex-col overflow-hidden relative">
+      {isDragOver && (
+        <div className="fixed inset-0 z-[140] pointer-events-none flex items-center justify-center bg-blue-950/45 backdrop-blur-[2px]">
+          <div className="px-7 py-5 rounded-2xl border-2 border-dashed border-sky-400 bg-slate-900/90 text-white shadow-2xl text-center space-y-1.5">
+            <div className="text-base font-bold">松开鼠标即可在棱镜工坊中打开</div>
+            <div className="text-xs text-sky-200">
+              支持拖入 PPT / Word / Excel / PDF / 视频 / STL / CSV / 代码或整个项目文件夹
+            </div>
+          </div>
+        </div>
+      )}
       <TopBar
         sidebarOpen={sidebarOpen}
         onToggleSidebar={() => setSidebarOpen((v) => !v)}
@@ -2512,6 +2850,11 @@ export const PrismWorkbench: React.FC<PrismWorkbenchProps> = ({
         onPickFile={() => void handlePickFile()}
         onNewScratchpad={handleNewScratchpad}
         onOpenQuickSearch={() => setQuickOpen({ open: true, mode: 'files' })}
+        quickOpenShortcut={
+          keybindings['quick-open-files']
+            ? formatShortcutLabel(keybindings['quick-open-files'])
+            : ''
+        }
         activeDocKind={activeFocusedTab?.kind || null}
         consoleOpen={consoleOpen}
         onToggleConsole={() => setConsoleOpen((v) => !v)}

@@ -12,6 +12,7 @@ import {
   AntigravityRecoveryResult,
   AppPathsInfo,
   ArchiveBrowseResult,
+  ArchivedFolderStatus,
   CanonicalMessage,
   ClaudeCandidate,
   ClaudeProviderInput,
@@ -99,6 +100,9 @@ export const api = {
 
   setArchived: (id: string, archived: boolean) =>
     invokeTauri<boolean>('set_archived', { id, archived }),
+
+  archiveConversations: (ids: string[]) =>
+    invokeTauri<ArchivedFolderStatus>('archive_conversations', { ids }),
 
   setPinned: (id: string, pinned: boolean) =>
     invokeTauri<boolean>('set_pinned', { id, pinned }),
@@ -273,6 +277,18 @@ export const api = {
 
   syncAllHarnesses: () =>
     invokeTauri<AllHarnessSyncReport>('sync_all_harnesses'),
+
+  getArchivedFolderStatus: () =>
+    invokeTauri<ArchivedFolderStatus>('get_archived_folder_status'),
+
+  syncArchivedConversationsFolder: () =>
+    invokeTauri<ArchivedFolderStatus>('sync_archived_conversations_folder'),
+
+  setArchivedConversationsDir: (path: string | null) =>
+    invokeTauri<ArchivedFolderStatus>('set_archived_conversations_dir', { path }),
+
+  openArchivedConversationsFolder: () =>
+    invokeTauri<ArchivedFolderStatus>('open_archived_conversations_folder'),
 
   getMachineName: () =>
     invokeTauri<string>('get_machine_name'),
@@ -1086,6 +1102,55 @@ async function mockInvoke<T>(cmd: string, args?: Record<string, unknown>): Promi
         target.title_user_edited = true;
       }
       return true as unknown as T;
+    }
+    case 'set_archived': {
+      const target = MOCK_CONVERSATIONS.find((c) => c.id === args?.id);
+      if (!target) return false as unknown as T;
+      target.archived = Boolean(args?.archived);
+      return true as unknown as T;
+    }
+    case 'archive_conversations': {
+      const ids = (args?.ids as string[]) || [];
+      for (const id of ids) {
+        const target = MOCK_CONVERSATIONS.find((c) => c.id === id);
+        if (target) target.archived = true;
+      }
+      const archived = MOCK_CONVERSATIONS.filter((c) => c.archived);
+      return {
+        folder_path: './archived-conversations',
+        default_folder_path: './archived-conversations',
+        is_custom: false,
+        archived_count: archived.length,
+        written_files: ids.length * 2,
+        removed_files: 0,
+        counts_by_source: {
+          antigravity: archived.filter((c) => c.source_kind === 'antigravity').length,
+          codex: archived.filter((c) => c.source_kind !== 'antigravity' && c.source_kind !== 'claude' && c.source_kind !== 't3code').length,
+          claude: archived.filter((c) => c.source_kind === 'claude').length,
+          t3code: archived.filter((c) => c.source_kind === 't3code').length,
+        },
+      } as unknown as T;
+    }
+    case 'get_archived_folder_status':
+    case 'sync_archived_conversations_folder':
+    case 'open_archived_conversations_folder':
+    case 'set_archived_conversations_dir': {
+      const archived = MOCK_CONVERSATIONS.filter((c) => c.archived);
+      const customPath = (args?.path as string | null) || null;
+      return {
+        folder_path: customPath || './archived-conversations',
+        default_folder_path: './archived-conversations',
+        is_custom: Boolean(customPath),
+        archived_count: archived.length,
+        written_files: 0,
+        removed_files: 0,
+        counts_by_source: {
+          antigravity: archived.filter((c) => c.source_kind === 'antigravity').length,
+          codex: archived.filter((c) => c.source_kind !== 'antigravity' && c.source_kind !== 'claude' && c.source_kind !== 't3code').length,
+          claude: archived.filter((c) => c.source_kind === 'claude').length,
+          t3code: archived.filter((c) => c.source_kind === 't3code').length,
+        },
+      } as unknown as T;
     }
     case 'set_pinned': {
       const target = MOCK_CONVERSATIONS.find((c) => c.id === args?.id);

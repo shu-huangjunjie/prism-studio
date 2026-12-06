@@ -121,11 +121,15 @@ describe('Codex crash-resilience UI', () => {
           autoSyncClients={{ codex: true, antigravity: true, claude: false, t3code: true }}
           onToggleAutoSync={onToggleAutoSync}
           onOpenCodexSnapshots={vi.fn()}
-          showArchived={false}
-          onShowArchivedChange={vi.fn()}
+          archivedCount={11}
+          archivedFolderPath="C:\\Users\\demo\\AppData\\Local\\PrismStudio\\archived-conversations"
+          onOpenArchivedFolder={vi.fn()}
         />
       </I18nProvider>
     );
+
+    // Dedicated archived folder button is shown with count; archived sessions stay out of the app UI
+    expect(screen.getByRole('button', { name: /已归档目录 \(11\)|Archived Folder \(11\)/i })).toBeTruthy();
 
     // Open the "..." dropdown menu
     fireEvent.click(screen.getByRole('button', { name: /更多操作|More/i }));

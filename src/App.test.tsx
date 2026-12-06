@@ -30,25 +30,30 @@ describe('Unified PrismStudio + Context Vault Shell', () => {
       expect(sessionsBtn.getAttribute('aria-current')).toBe('page');
     });
 
-    // Toggle theme from unified nav rail and verify both .dark and data-theme stay synced
-    const themeBtn = within(nav).getByRole('button', { name: /深色|Dark|浅色|Light|护眼|Sepia/i });
-    fireEvent.click(themeBtn);
+    // Toggle theme from Settings Center (consolidated from bottom rail) and verify .dark + data-theme stay synced
+    const settingsBtn = within(nav).getByRole('button', { name: /应用设置|Settings/i });
+    fireEvent.click(settingsBtn);
+    const settingsDialog = await screen.findByRole('dialog', { name: '棱镜工坊设置中心' });
+    fireEvent.click(within(settingsDialog).getByRole('button', { name: /通用与外观/ }));
+    fireEvent.click(within(settingsDialog).getByRole('button', { name: /深空极夜/ }));
     await waitFor(() => {
       expect(document.documentElement.classList.contains('dark')).toBe(true);
       expect(document.documentElement.getAttribute('data-theme')).toBe('dark');
     });
   });
 
-  it('opens Quick Launch visibly even while staying on the Workbench tab (via portal)', async () => {
+  it('opens Quick Launch visibly from Settings Center and Ctrl+L even while staying on Workbench', async () => {
     render(
       <I18nProvider>
         <App />
       </I18nProvider>
     );
 
+    // Trigger via consolidated Settings -> General -> Open Quick Launch
     const nav = screen.getByRole('navigation');
-    const quickLaunchBtn = within(nav).getByRole('button', { name: /快启|Launch/i });
-    fireEvent.click(quickLaunchBtn);
+    fireEvent.click(within(nav).getByRole('button', { name: /应用设置|Settings/i }));
+    fireEvent.click(await screen.findByRole('button', { name: /通用与外观/ }));
+    fireEvent.click(screen.getByRole('button', { name: /打开快捷启动/ }));
 
     // QuickLaunchModal must portal onto document.body rather than staying trapped inside the hidden Vault wrapper
     const title = await screen.findByText(/快速启动工作台|Quick Launch/i);
@@ -108,9 +113,15 @@ describe('Unified PrismStudio + Context Vault Shell', () => {
     expect(within(unifiedTopbar as HTMLElement).getByRole('button', { name: '新空间打开' })).toBeTruthy();
     expect(within(unifiedTopbar as HTMLElement).getByRole('button', { name: '快速跳转文件或命令' })).toBeTruthy();
 
-    // Auto-start button toggles cleanly ON -> OFF with status toast
+    // Bottom rail stays clean with only the single consolidated Settings button
     const nav = screen.getByRole('navigation');
-    const autoStartBtn = within(nav).getByRole('button', { name: /开机自启动|Auto-start/i });
+    expect(within(nav).queryByRole('button', { name: /开机自启动|Auto-start/i })).toBeNull();
+    expect(within(nav).queryByRole('button', { name: /快启|Launch/i })).toBeNull();
+
+    // Auto-start button inside Settings -> General toggles cleanly ON -> OFF with status toast
+    fireEvent.click(within(nav).getByRole('button', { name: /应用设置|Settings/i }));
+    fireEvent.click(await screen.findByRole('button', { name: /通用与外观/ }));
+    const autoStartBtn = screen.getByRole('button', { name: /未开启（点击开启）|已开启（点击关闭）/ });
     expect(autoStartBtn.getAttribute('aria-pressed')).toBe('false');
 
     fireEvent.click(autoStartBtn);
@@ -124,5 +135,28 @@ describe('Unified PrismStudio + Context Vault Shell', () => {
       expect(autoStartBtn.getAttribute('aria-pressed')).toBe('false');
     });
     expect(screen.getByText(/已关闭 Windows 开机自启动/)).toBeTruthy();
+  });
+
+  it('opens Settings Center via nav rail button and Ctrl+, shortcut', async () => {
+    render(
+      <I18nProvider>
+        <App />
+      </I18nProvider>
+    );
+
+    const nav = screen.getByRole('navigation');
+    const settingsBtn = within(nav).getByRole('button', { name: /应用设置|Settings/i });
+    fireEvent.click(settingsBtn);
+
+    expect(await screen.findByRole('dialog', { name: '棱镜工坊设置中心' })).toBeTruthy();
+
+    fireEvent.keyDown(window, { key: 'Escape' });
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog', { name: '棱镜工坊设置中心' })).toBeNull();
+    });
+
+    // Re-open via default Ctrl+, shortcut
+    fireEvent.keyDown(window, { key: ',', code: 'Comma', ctrlKey: true });
+    expect(await screen.findByRole('dialog', { name: '棱镜工坊设置中心' })).toBeTruthy();
   });
 });

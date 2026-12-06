@@ -1,8 +1,16 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { listen } from '@tauri-apps/api/event';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { getCurrentWindow } from '@tauri-apps/api/window';
-import { isTauriRuntime } from '@prism/api/client';
-import type { PrismBridgeAction, ThemeMode } from '@prism/types';
+import {
+  getContextMenuStatus,
+  getGlobalHotkeyStatus,
+  isTauriRuntime,
+  setCloseToTray,
+  setContextMenuEnabled,
+  setGlobalHotkeyConfig,
+} from '@prism/api/client';
+import type { ContentWidth, PrismBridgeAction, ThemeMode } from '@prism/types';
 import { PrismWorkbench } from '@prism/PrismWorkbench';
 import { VaultWorkspace, type VaultTab } from '@vault/VaultWorkspace';
 import { inProcessBridge } from './bridge/inProcessBridge';
@@ -10,11 +18,21 @@ import {
   AppUpdaterModal,
   type UpdaterUiStatus,
 } from './components/AppUpdaterModal';
+import { SettingsModal, type SettingsTabId } from './components/SettingsModal';
 import { UnifiedNavRail, type UnifiedAppPage } from './components/UnifiedNavRail';
 import {
   getAutoStartStatus,
   setAutoStartEnabled,
 } from './utils/autoStart';
+import {
+  computeKeybindingOverrides,
+  formatShortcutLabel,
+  loadResolvedKeybindings,
+  matchesShortcut,
+  saveKeybindingOverrides,
+  subscribeKeybindings,
+  type ResolvedKeybindings,
+} from './utils/keybindings';
 import {
   checkForAppUpdate,
   FALLBACK_APP_VERSION,
@@ -37,6 +55,22 @@ export const App: React.FC = () => {
   const [lastVaultTab, setLastVaultTab] = useState<VaultTab>('sessions');
   const [vaultMounted, setVaultMounted] = useState<boolean>(false);
   const [quickLaunchOpen, setQuickLaunchOpen] = useState<boolean>(false);
+
+  // Settings Center & customizable keyboard shortcuts state
+  const [settingsOpen, setSettingsOpen] = useState<boolean>(false);
+  const [settingsTab, setSettingsTab] = useState<SettingsTabId>('shortcuts');
+  const [keybindings, setKeybindings] = useState<ResolvedKeybindings>(() =>
+    loadResolvedKeybindings()
+  );
+  const [docFontSize, setDocFontSize] = useState<number>(16);
+  const [docContentWidth, setDocContentWidth] = useState<ContentWidth>('comfortable');
+  const [restoreTabsOnStartup, setRestoreTabsOnStartup] = useState<boolean>(true);
+  const [closeToTray, setCloseToTrayState] = useState<boolean>(true);
+  const [globalHotkeyEnabled, setGlobalHotkeyEnabled] = useState<boolean>(true);
+  const [globalHotkey, setGlobalHotkey] = useState<string>('Ctrl+Alt+Space');
+  const [globalHotkeyError, setGlobalHotkeyError] = useState<string | null>(null);
+  const [contextMenuEnabled, setContextMenuEnabledState] = useState<boolean>(false);
+  const [contextMenuBusy, setContextMenuBusy] = useState<boolean>(false);
 
   // In-app GitHub Releases auto-updater state
   const [updaterOpen, setUpdaterOpen] = useState<boolean>(false);
@@ -192,18 +226,23 @@ export const App: React.FC = () => {
     };
   }, [applyUiZoom]);
 
-  // Allow resetting UI zoom via Ctrl+0 (when on Vault pages or via Ctrl+Shift+0 anywhere)
+  // Allow resetting UI zoom via customizable reset-ui-zoom shortcut (or Ctrl+0/+/- on Vault pages)
   useEffect(() => {
     const onResetKey = (e: KeyboardEvent) => {
-      const mod = e.ctrlKey || e.metaKey;
-      if (!mod) return;
-      if (e.key === '0' && (e.shiftKey || page !== 'workbench')) {
+      if (matchesShortcut(e, keybindings['reset-ui-zoom'])) {
         e.preventDefault();
         applyUiZoom(() => 1);
-      } else if (page !== 'workbench' && (e.key === '=' || e.key === '+')) {
+        return;
+      }
+      const mod = e.ctrlKey || e.metaKey;
+      if (!mod || page === 'workbench') return;
+      if (e.key === '0') {
+        e.preventDefault();
+        applyUiZoom(() => 1);
+      } else if (e.key === '=' || e.key === '+') {
         e.preventDefault();
         applyUiZoom((z) => z + 0.05);
-      } else if (page !== 'workbench' && e.key === '-') {
+      } else if (e.key === '-') {
         e.preventDefault();
         applyUiZoom((z) => z - 0.05);
       }
@@ -215,7 +254,7 @@ export const App: React.FC = () => {
       window.removeEventListener('keydown', onResetKey);
       window.removeEventListener('prism://reset-ui-zoom', onExternalReset);
     };
-  }, [applyUiZoom, page]);
+  }, [applyUiZoom, keybindings, page]);
 
   // Synchronize both PrismStudio (`data-theme`) and Context Vault (`.dark` class)
   useEffect(() => {
@@ -403,12 +442,177 @@ export const App: React.FC = () => {
     };
   }, [runUpdateCheck]);
 
-  // Global cross-module shortcuts: Ctrl+K (AI Sessions search) and Ctrl+L (Quick Launch)
+  const handleOpenSettings = useCallback((tab: SettingsTabId = 'shortcuts') => {
+    setSettingsTab(tab);
+    setSettingsOpen(true);
+  }, []);
+
+  const handleChangeKeybindings = useCallback((next: ResolvedKeybindings) => {
+    const overrides = computeKeybindingOverrides(next);
+    const resolved = saveKeybindingOverrides(overrides, true);
+    setKeybindings(resolved);
+  }, []);
+
+  const handleChangeDocFontSize = useCallback((nextSize: number) => {
+    const clamped = Math.min(26, Math.max(12, Math.round(nextSize)));
+    setDocFontSize(clamped);
+    window.dispatchEvent(
+      new CustomEvent('prism://set-reading-prefs', { detail: { fontSize: clamped } })
+    );
+  }, []);
+
+  const handleChangeDocContentWidth = useCallback((nextWidth: ContentWidth) => {
+    setDocContentWidth(nextWidth);
+    window.dispatchEvent(
+      new CustomEvent('prism://set-reading-prefs', { detail: { contentWidth: nextWidth } })
+    );
+  }, []);
+
+  const handleToggleRestoreTabs = useCallback(() => {
+    setRestoreTabsOnStartup((prev) => {
+      const next = !prev;
+      window.dispatchEvent(
+        new CustomEvent('prism://set-reading-prefs', {
+          detail: { restoreTabsOnStartup: next },
+        })
+      );
+      showShellToast(
+        'info',
+        next ? '已开启重启自动恢复打开的标签页' : '已关闭重启自动恢复标签页'
+      );
+      return next;
+    });
+  }, [showShellToast]);
+
+  const handleToggleCloseToTray = useCallback(async () => {
+    const next = !closeToTray;
+    try {
+      await setCloseToTray(next);
+      setCloseToTrayState(next);
+      showShellToast(
+        'info',
+        next ? '关闭窗口时将最小化到右下角系统托盘' : '关闭窗口时将直接退出程序'
+      );
+    } catch (err) {
+      showShellToast('error', `更新托盘设置失败：${String(err)}`);
+    }
+  }, [closeToTray, showShellToast]);
+
+  const handleUpdateGlobalHotkey = useCallback(
+    async (enabled: boolean, shortcut: string) => {
+      try {
+        const res = await setGlobalHotkeyConfig(enabled, shortcut);
+        setGlobalHotkeyEnabled(res.enabled);
+        setGlobalHotkey(res.shortcut);
+        setGlobalHotkeyError(res.error ?? null);
+        if (res.error) {
+          showShellToast('error', res.error);
+        } else if (res.enabled) {
+          showShellToast('success', `系统全局唤起热键已生效：${res.shortcut}`);
+        } else {
+          showShellToast('info', '已关闭系统全局唤起热键');
+        }
+      } catch (err) {
+        setGlobalHotkeyError(String(err));
+      }
+    },
+    [showShellToast]
+  );
+
+  const handleToggleContextMenu = useCallback(async () => {
+    if (contextMenuBusy) return;
+    setContextMenuBusy(true);
+    try {
+      const res = await setContextMenuEnabled(!contextMenuEnabled);
+      setContextMenuEnabledState(res.enabled);
+      showShellToast(
+        res.enabled ? 'success' : 'info',
+        res.enabled
+          ? '已添加 Windows 右键菜单「用 PrismStudio 打开」'
+          : '已移除 Windows 右键菜单集成'
+      );
+    } catch (err) {
+      showShellToast('error', `设置右键菜单失败：${String(err)}`);
+    } finally {
+      setContextMenuBusy(false);
+    }
+  }, [contextMenuBusy, contextMenuEnabled, showShellToast]);
+
+  // Load desktop integration statuses (global hotkey, context menu) & tray menu open-settings event
+  useEffect(() => {
+    let active = true;
+    void getGlobalHotkeyStatus()
+      .then((st) => {
+        if (!active) return;
+        setGlobalHotkeyEnabled(st.enabled);
+        if (st.shortcut) setGlobalHotkey(st.shortcut);
+        setGlobalHotkeyError(st.error ?? null);
+      })
+      .catch(() => {});
+    void getContextMenuStatus()
+      .then((st) => {
+        if (active) setContextMenuEnabledState(st.enabled);
+      })
+      .catch(() => {});
+
+    let unlistenTray: (() => void) | null = null;
+    if (isTauriRuntime()) {
+      void listen<string>('prism-open-settings', (evt) => {
+        if (!active) return;
+        const tab = (evt.payload as SettingsTabId) || 'shortcuts';
+        handleOpenSettings(tab);
+      }).then((fn) => {
+        if (active) unlistenTray = fn;
+        else fn();
+      });
+    }
+    return () => {
+      active = false;
+      unlistenTray?.();
+    };
+  }, [handleOpenSettings]);
+
+  // Keep keybindings & reading prefs synchronized with PrismWorkbench events
+  useEffect(() => {
+    const unsubKb = subscribeKeybindings((next) => setKeybindings(next));
+    const onOpenSettingsEvt = (e: Event) => {
+      const tab = (e as CustomEvent<{ tab?: SettingsTabId }>).detail?.tab;
+      handleOpenSettings(tab || 'shortcuts');
+    };
+    const onReadingSync = (e: Event) => {
+      const detail = (
+        e as CustomEvent<{
+          fontSize?: number;
+          contentWidth?: ContentWidth;
+          restoreTabsOnStartup?: boolean;
+          closeToTray?: boolean;
+        }>
+      ).detail;
+      if (typeof detail?.fontSize === 'number') setDocFontSize(detail.fontSize);
+      if (detail?.contentWidth) setDocContentWidth(detail.contentWidth);
+      if (typeof detail?.restoreTabsOnStartup === 'boolean') {
+        setRestoreTabsOnStartup(detail.restoreTabsOnStartup);
+      }
+      if (typeof detail?.closeToTray === 'boolean') {
+        setCloseToTrayState(detail.closeToTray);
+      }
+    };
+    window.addEventListener('prism://open-settings', onOpenSettingsEvt);
+    window.addEventListener('prism://reading-prefs-synced', onReadingSync);
+    return () => {
+      unsubKb();
+      window.removeEventListener('prism://open-settings', onOpenSettingsEvt);
+      window.removeEventListener('prism://reading-prefs-synced', onReadingSync);
+    };
+  }, [handleOpenSettings]);
+
+  // Global cross-module customizable shortcuts: Settings, AI Sessions search, Quick Launch
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey) return;
-      const key = e.key.toLowerCase();
-      if (key === 'k') {
+      if (matchesShortcut(e, keybindings['open-settings'])) {
+        e.preventDefault();
+        setSettingsOpen((prev) => !prev);
+      } else if (matchesShortcut(e, keybindings['open-sessions-search'])) {
         e.preventDefault();
         setVaultMounted(true);
         setLastVaultTab('sessions');
@@ -420,7 +624,7 @@ export const App: React.FC = () => {
           input?.focus();
           input?.select();
         }, 40);
-      } else if (key === 'l') {
+      } else if (matchesShortcut(e, keybindings['toggle-quick-launch'])) {
         e.preventDefault();
         setVaultMounted(true);
         setQuickLaunchOpen((prev) => !prev);
@@ -428,7 +632,7 @@ export const App: React.FC = () => {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, []);
+  }, [keybindings]);
 
   // Sync window title when on Vault pages (Workbench manages its own title when visible)
   useEffect(() => {
@@ -453,15 +657,19 @@ export const App: React.FC = () => {
       <UnifiedNavRail
         page={page}
         onPageChange={handlePageChange}
-        theme={theme}
-        onToggleTheme={handleToggleRailTheme}
-        onOpenQuickLaunch={handleOpenQuickLaunch}
         hasUpdate={Boolean(availableUpdate)}
         updateVersion={availableUpdate?.version ?? null}
-        onOpenUpdater={handleOpenUpdater}
-        autoStartEnabled={autoStartEnabled}
-        autoStartBusy={autoStartBusy}
-        onToggleAutoStart={() => void handleToggleAutoStart()}
+        onOpenSettings={() => handleOpenSettings('shortcuts')}
+        settingsShortcut={
+          keybindings['open-settings']
+            ? formatShortcutLabel(keybindings['open-settings'])
+            : ''
+        }
+        sessionsShortcut={
+          keybindings['open-sessions-search']
+            ? formatShortcutLabel(keybindings['open-sessions-search'])
+            : ''
+        }
       />
 
       <div className="flex-1 min-w-0 h-full relative overflow-hidden">
@@ -532,6 +740,42 @@ export const App: React.FC = () => {
           </button>
         </div>
       )}
+
+      <SettingsModal
+        open={settingsOpen}
+        initialTab={settingsTab}
+        onClose={() => setSettingsOpen(false)}
+        keybindings={keybindings}
+        onChangeKeybindings={handleChangeKeybindings}
+        theme={theme}
+        onChangeTheme={handleChangeTheme}
+        uiZoom={uiZoom}
+        onChangeUiZoom={(next) => applyUiZoom(() => next)}
+        fontSize={docFontSize}
+        onChangeFontSize={handleChangeDocFontSize}
+        contentWidth={docContentWidth}
+        onChangeContentWidth={handleChangeDocContentWidth}
+        autoStartEnabled={autoStartEnabled}
+        autoStartBusy={autoStartBusy}
+        onToggleAutoStart={() => void handleToggleAutoStart()}
+        onOpenQuickLaunch={handleOpenQuickLaunch}
+        restoreTabsOnStartup={restoreTabsOnStartup}
+        onToggleRestoreTabs={handleToggleRestoreTabs}
+        closeToTray={closeToTray}
+        onToggleCloseToTray={() => void handleToggleCloseToTray()}
+        globalHotkeyEnabled={globalHotkeyEnabled}
+        globalHotkey={globalHotkey}
+        globalHotkeyError={globalHotkeyError}
+        onUpdateGlobalHotkey={(en, sc) => void handleUpdateGlobalHotkey(en, sc)}
+        contextMenuEnabled={contextMenuEnabled}
+        contextMenuBusy={contextMenuBusy}
+        onToggleContextMenu={() => void handleToggleContextMenu()}
+        currentVersion={currentVersion}
+        runtimeInfo={runtimeInfo}
+        hasUpdate={Boolean(availableUpdate)}
+        updateVersion={availableUpdate?.version ?? null}
+        onOpenUpdater={handleOpenUpdater}
+      />
 
       <AppUpdaterModal
         open={updaterOpen}

@@ -14,6 +14,7 @@ export interface AntigravityCandidate {
   status: string;
   exists_locally: boolean;
   has_updates?: boolean;
+  archived?: boolean;
   transcript_path: string;
   has_full_transcript: boolean;
 }

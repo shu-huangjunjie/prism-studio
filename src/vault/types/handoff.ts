@@ -33,5 +33,6 @@ export interface HandoffResult {
   syncedNewMessages: number;
   totalMessages: number;
   launched: boolean;
+  sessionReused?: boolean;
   warnings: string[];
 }

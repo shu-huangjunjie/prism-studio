@@ -5,6 +5,8 @@ import {
   DatabaseZap,
   Ellipsis,
   ExternalLink,
+  FolderArchive,
+  FolderOpen,
   FolderSync,
   ListFilter,
   Loader2,
@@ -58,8 +60,11 @@ interface SessionsHeaderProps {
   autoSyncClients: Record<SourceCategory, boolean>;
   onToggleAutoSync: (source: SourceCategory) => void;
   onOpenCodexSnapshots: () => void;
-  showArchived: boolean;
-  onShowArchivedChange: (show: boolean) => void;
+  archivedCount?: number;
+  archivedFolderPath?: string | null;
+  onOpenArchivedFolder?: () => void;
+  onBrowseArchivedFolderInPrism?: () => void;
+  onSyncArchivedFolder?: () => void;
 }
 
 /** Top bar of the sessions page: source tabs, then scan, publish and database actions. */
@@ -86,8 +91,11 @@ export const SessionsHeader: React.FC<SessionsHeaderProps> = ({
   autoSyncClients,
   onToggleAutoSync,
   onOpenCodexSnapshots,
-  showArchived,
-  onShowArchivedChange,
+  archivedCount = 0,
+  archivedFolderPath,
+  onOpenArchivedFolder,
+  onBrowseArchivedFolderInPrism,
+  onSyncArchivedFolder,
 }) => {
   const { t, interpolate } = useI18n();
   const name = SOURCE_NAME[activeSource];
@@ -163,6 +171,20 @@ export const SessionsHeader: React.FC<SessionsHeaderProps> = ({
           {t.sessions.machineArchive}
         </Button>
       )}
+      {onOpenArchivedFolder && (
+        <Button
+          icon={<FolderArchive size={13} />}
+          onClick={onOpenArchivedFolder}
+          title={
+            archivedFolderPath
+              ? `${t.sessions.archivedFolderTooltip}\n${archivedFolderPath}`
+              : t.sessions.archivedFolderTooltip
+          }
+        >
+          {t.sessions.archivedFolder}
+          {archivedCount > 0 ? ` (${archivedCount})` : ''}
+        </Button>
+      )}
       <div className="h-4 w-px bg-slate-200 dark:bg-slate-700/80 mx-0.5" />
       <Button
         variant="danger"
@@ -206,7 +228,37 @@ export const SessionsHeader: React.FC<SessionsHeaderProps> = ({
           { key: 'codex-snapshots', label: t.sessions.codexSnapshots, icon: <ShieldCheck size={13} />, dividerBefore: true, onSelect: onOpenCodexSnapshots },
           { key: 'import', label: t.sessions.importConversations, icon: <UploadCloud size={13} />, onSelect: onOpenImport },
           { key: 'backup', label: t.sessions.backupDatabase, icon: <Database size={13} />, onSelect: onBackup },
-          { key: 'archived', label: t.sidebar.showArchived, checked: showArchived, dividerBefore: true, onSelect: () => onShowArchivedChange(!showArchived) },
+          ...(onOpenArchivedFolder
+            ? [
+                {
+                  key: 'open-archived-folder',
+                  label: t.sessions.openArchivedFolder,
+                  icon: <FolderArchive size={13} />,
+                  dividerBefore: true,
+                  onSelect: onOpenArchivedFolder,
+                },
+              ]
+            : []),
+          ...(onBrowseArchivedFolderInPrism
+            ? [
+                {
+                  key: 'browse-archived-prism',
+                  label: t.sessions.browseArchivedInPrism,
+                  icon: <FolderOpen size={13} />,
+                  onSelect: onBrowseArchivedFolderInPrism,
+                },
+              ]
+            : []),
+          ...(onSyncArchivedFolder
+            ? [
+                {
+                  key: 'sync-archived-folder',
+                  label: t.sessions.syncArchivedFolder,
+                  icon: <RefreshCw size={13} />,
+                  onSelect: onSyncArchivedFolder,
+                },
+              ]
+            : []),
         ]}
       />
     </PageHeader>

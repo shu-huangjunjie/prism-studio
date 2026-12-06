@@ -7,12 +7,20 @@ export type DocKind =
   | 'html'
   | 'code'
   | 'image'
+  | 'video'
+  | 'model3d'
+  | 'office'
   | 'file';
 
 export interface SavedWorkspaceSession {
   id: string;
   name?: string | null;
   rootPaths: string[];
+  leftTabPaths?: string[];
+  leftActivePath?: string | null;
+  rightTabPaths?: string[];
+  rightActivePath?: string | null;
+  splitMode?: boolean;
 }
 
 export interface UserPreferences {
@@ -26,6 +34,12 @@ export interface UserPreferences {
   preferredPython?: string | null;
   savedWorkspaces?: SavedWorkspaceSession[];
   activeWorkspaceId?: string | null;
+  keybindings?: Record<string, string>;
+  restoreTabsOnStartup?: boolean;
+  closeToTray?: boolean;
+  globalHotkeyEnabled?: boolean;
+  globalHotkey?: string;
+  archivedConversationsDir?: string | null;
 }
 
 export interface RuntimeProfile {
@@ -263,4 +277,114 @@ export interface AiSessionMarkdownPayload {
   projectPath?: string | null;
   sourceKind: string;
   markdown: string;
+}
+
+export interface OfficeEnginesInfo {
+  hasMsPowerpoint: boolean;
+  hasMsWord: boolean;
+  hasMsExcel: boolean;
+  wpsPptProgId?: string | null;
+  wpsWordProgId?: string | null;
+  wpsExcelProgId?: string | null;
+  libreofficePath?: string | null;
+}
+
+export interface OfficeCacheStats {
+  cacheDir: string;
+  pdfCount: number;
+  totalBytes: number;
+}
+
+export interface OfficePdfPreviewPayload {
+  sourcePath: string;
+  pdfPath: string;
+  pdfSlashPath: string;
+  pdfSizeBytes: number;
+  engine: string;
+  fromCache: boolean;
+  conversionMs: number;
+  category: 'presentation' | 'document' | 'spreadsheet' | string;
+}
+
+export interface OfficeSlideItem {
+  index: number;
+  title: string;
+  paragraphs: string[];
+  tables: string[][][];
+  notes: string;
+  images: string[];
+}
+
+export interface OfficeDocBlock {
+  kind: 'heading' | 'paragraph' | 'table' | 'image' | string;
+  level?: number | null;
+  text?: string | null;
+  rows?: string[][] | null;
+  imagePath?: string | null;
+}
+
+export interface OfficeSheetData {
+  name: string;
+  totalRows: number;
+  totalCols: number;
+  rows: string[][];
+  truncated: boolean;
+}
+
+export interface OfficeStructuredPreview {
+  sourcePath: string;
+  extension: string;
+  category: 'presentation' | 'document' | 'spreadsheet' | string;
+  title?: string | null;
+  slides: OfficeSlideItem[];
+  blocks: OfficeDocBlock[];
+  sheets: OfficeSheetData[];
+  warnings: string[];
+  truncated: boolean;
+}
+
+export interface ContextMenuStatus {
+  enabled: boolean;
+  supported: boolean;
+  executablePath: string;
+  isDevBuild: boolean;
+}
+
+export interface GlobalHotkeyStatus {
+  enabled: boolean;
+  shortcut: string;
+  registered: boolean;
+  error?: string | null;
+}
+
+export interface TerminalOutputEvent {
+  sessionId: string;
+  stream: 'stdout' | 'stderr' | 'system' | string;
+  text: string;
+}
+
+export interface GitFileEntry {
+  path: string;
+  indexStatus: string;
+  worktreeStatus: string;
+  staged: boolean;
+  unstaged: boolean;
+  untracked: boolean;
+}
+
+export interface GitWorkspaceStatus {
+  isGitRepo: boolean;
+  repoRoot: string;
+  branch: string;
+  upstream?: string | null;
+  ahead: number;
+  behind: number;
+  files: GitFileEntry[];
+}
+
+export interface GitDiffPayload {
+  path: string;
+  staged: boolean;
+  diff: string;
+  isUntracked: boolean;
 }

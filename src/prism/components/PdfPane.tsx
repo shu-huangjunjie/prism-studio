@@ -64,6 +64,10 @@ export interface PdfPaneProps {
   sizeBytes?: number;
   assetBaseUrl: string;
   isActive?: boolean;
+  /** Original Office document path when previewing a cached Office->PDF render. */
+  sourceFilePath?: string;
+  /** Initial state of the right-hand annotations/outline sidebar (defaults to true). */
+  defaultSidebarOpen?: boolean;
   onOpenGeneratedMarkdown?: (params: {
     suggestedName: string;
     markdown: string;
@@ -669,8 +673,11 @@ export const PdfPane: React.FC<PdfPaneProps> = ({
   sizeBytes,
   assetBaseUrl,
   isActive = true,
+  sourceFilePath,
+  defaultSidebarOpen = true,
   onOpenGeneratedMarkdown,
 }) => {
+  const effectiveSourcePath = sourceFilePath || filePath;
   const rawStreamUrl = useMemo(
     () => buildAssetStreamUrl(assetBaseUrl, slashPath),
     [assetBaseUrl, slashPath]
@@ -698,7 +705,7 @@ export const PdfPane: React.FC<PdfPaneProps> = ({
   const [activeColor, setActiveColor] = useState<PdfAnnotationColor>('amber');
   const [annotations, setAnnotations] = useState<PdfAnnotation[]>([]);
   const [defaultAuthor, setDefaultAuthor] = useState<string>('我');
-  const [sidebarOpen, setSidebarOpen] = useState<boolean>(true);
+  const [sidebarOpen, setSidebarOpen] = useState<boolean>(defaultSidebarOpen);
   const [sidebarTab, setSidebarTab] = useState<'annotations' | 'outline'>('annotations');
   const [activeAnnotationId, setActiveAnnotationId] = useState<string | null>(null);
   const [flashingAnnotationId, setFlashingAnnotationId] = useState<string | null>(null);
@@ -731,11 +738,11 @@ export const PdfPane: React.FC<PdfPaneProps> = ({
     []
   );
 
-  // Load persisted annotations for this PDF
+  // Load persisted annotations for this PDF (keyed by original Office file when embedded)
   useEffect(() => {
     let cancelled = false;
     annotationsLoadedRef.current = false;
-    loadPdfAnnotations(filePath)
+    loadPdfAnnotations(effectiveSourcePath)
       .then((stored) => {
         if (cancelled) return;
         if (stored) {
@@ -756,7 +763,7 @@ export const PdfPane: React.FC<PdfPaneProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [filePath]);
+  }, [effectiveSourcePath]);
 
   // Debounced auto-save of PDF annotations + replies
   const persistAnnotationStore = useCallback(
@@ -768,14 +775,14 @@ export const PdfPane: React.FC<PdfPaneProps> = ({
       saveTimerRef.current = window.setTimeout(() => {
         const doc: PdfAnnotationDocument = {
           version: 1,
-          filePath,
+          filePath: effectiveSourcePath,
           defaultAuthor: nextAuthor,
           annotations: nextAnnotations,
         };
-        void savePdfAnnotations(filePath, doc);
+        void savePdfAnnotations(effectiveSourcePath, doc);
       }, 280);
     },
-    [filePath]
+    [effectiveSourcePath]
   );
 
   // Load PDF Document via PDF.js
@@ -1210,15 +1217,16 @@ export const PdfPane: React.FC<PdfPaneProps> = ({
 
   // PDF -> Markdown Conversion Engine Trigger
   const pdfBaseStem = useMemo(() => {
-    const fileName = filePath.replace(/\//g, '\\').split('\\').pop() || '文档.pdf';
-    return fileName.replace(/\.pdf$/i, '');
-  }, [filePath]);
+    const fileName =
+      effectiveSourcePath.replace(/\//g, '\\').split('\\').pop() || '文档.pdf';
+    return fileName.replace(/\.[^.]+$/, '');
+  }, [effectiveSourcePath]);
 
   const pdfParentDir = useMemo(() => {
-    const norm = filePath.replace(/\//g, '\\');
+    const norm = effectiveSourcePath.replace(/\//g, '\\');
     const idx = norm.lastIndexOf('\\');
     return idx > 0 ? norm.slice(0, idx) : '';
-  }, [filePath]);
+  }, [effectiveSourcePath]);
 
   const handleConvertPdfToMarkdown = useCallback(async () => {
     if (!pdfDoc || convertingMd) return;
@@ -1316,7 +1324,7 @@ export const PdfPane: React.FC<PdfPaneProps> = ({
             </button>
             <button
               type="button"
-              onClick={() => revealInExplorer(filePath)}
+              onClick={() => revealInExplorer(effectiveSourcePath)}
               className="flex items-center gap-1 px-2 py-1 rounded hover:bg-black/5 dark:hover:bg-white/10"
             >
               <ExternalLink className="w-3.5 h-3.5" />
@@ -1580,8 +1588,8 @@ export const PdfPane: React.FC<PdfPaneProps> = ({
 
           <button
             type="button"
-            onClick={() => revealInExplorer(filePath)}
-            title={`在资源管理器中定位：${filePath}`}
+            onClick={() => revealInExplorer(effectiveSourcePath)}
+            title={`在资源管理器中定位：${effectiveSourcePath}`}
             className="p-1 rounded-lg border hover:bg-black/5 dark:hover:bg-white/10"
             style={{ borderColor: 'var(--dp-border-strong)' }}
           >

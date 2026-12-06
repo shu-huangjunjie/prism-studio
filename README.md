@@ -10,10 +10,10 @@
 
 ## 核心特性
 
-- **多工作空间 & 实时目录同步**：支持 `Alt+1..9` 多工作空间 0ms 秒切、单空间并列挂载多个工程目录、大型目录首帧秒开与按需懒加载，以及基于 Windows 原生 `ReadDirectoryChangesW` 的实时目录自动刷新。
-- **科研文档与多语言代码运行**：内置 Python / JS / TS / PowerShell / Batch / Rust 编辑与 `F5` 一键运行、Markdown（KaTeX / Mermaid）、PDF 批注与转 Markdown、图片灯箱缩放，以及 PPT / Word / Excel / CAD 文件原生 `ShellExecuteW` 一键系统打开。
-- **AI 会话库（Context Vault）**：一键聚合扫描 **Codex / Antigravity / Claude Code / T3 Code** 全量会话，支持 FTS5 秒级全文检索、Codex 索引快照保护、按 `workspaces/<harness>/<工作文件夹>/*.md` 与 `database/` 结构一键推送到私有 GitHub 仓库、单条 Markdown 接力复制及换机无损还原。
-- **技能 / MCP / 账号额度统一管理**：跨客户端管理 Skills、MCP 服务器与多账号登录/切换/实时额度监控，支持 `Ctrl+L` 快捷启动外部工具。
+- **多工作空间 & 实时目录同步**：支持 `Alt+1..9` 多工作空间 0ms 秒切、单空间并列挂载多个工程目录、启动自动恢复上次会话、系统托盘常驻与全局热键（默认 `Ctrl+Alt+Space`）、原生拖拽打开与 Windows 右键菜单集成，以及基于 `ReadDirectoryChangesW` 的实时目录刷新。
+- **科研文档、通用办公文档与多语言代码运行**：内置 Python / JS / TS / PowerShell / Batch / Rust 编辑与 `F5` 一键运行、持久化交互式 PowerShell 终端、内置 Git 面板；原生内置预览 **PPT / Word / Excel / WPS / ODF / RTF**（Office/WPS 原生高精度 PDF 转换缓存 + 纯 Rust 离线兜底）、Markdown（KaTeX / Mermaid）、PDF 批注与转 Markdown、视频逐帧步进与 PNG 抓帧、CSV/TSV 表格与多序列图表、3D 模型（STL/OBJ）及图片灯箱。
+- **AI 会话库（Context Vault）与跨工具无损会话接力**：一键聚合扫描 **Codex / Antigravity / Claude Code / T3 Code** 全量会话，支持 FTS5 秒级全文检索、**已归档会话自动隔离与专属归档文件夹同步**、Codex 索引快照保护、一键推送到私有 GitHub 备份仓库，以及全面适配新版 Codex (`0.174+`) / Claude / Antigravity 的幂等免重复跨工具会话接力。
+- **统一设置中心 & 技能 / MCP / 账号额度管理**：整合 22 项可自定义快捷键（含冲突检测）、开机自启、托盘与全局热键、归档目录、主题语言与更新检查于统一「设置」中心；跨客户端管理 Skills、MCP 服务器与多账号额度监控。
 - **安装版 & 便携版全支持应用内自动更新**：支持从 GitHub Releases 自动检测对应架构（x64 / ARM64）新版本；安装版通过 Ed25519 验签静默升级，便携版通过 SHA-256 + PE 架构校验原地热替换 `PrismStudio.exe` 并保留 `data/` 目录。
 
 ---

@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone)]
@@ -17,6 +18,24 @@ pub struct SavedWorkspaceSession {
     pub name: Option<String>,
     #[serde(default)]
     pub root_paths: Vec<String>,
+    #[serde(default)]
+    pub left_tab_paths: Vec<String>,
+    #[serde(default)]
+    pub left_active_path: Option<String>,
+    #[serde(default)]
+    pub right_tab_paths: Vec<String>,
+    #[serde(default)]
+    pub right_active_path: Option<String>,
+    #[serde(default)]
+    pub split_mode: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_global_hotkey() -> String {
+    "Ctrl+Alt+Space".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -35,6 +54,18 @@ pub struct UserPreferences {
     pub saved_workspaces: Vec<SavedWorkspaceSession>,
     #[serde(default)]
     pub active_workspace_id: Option<String>,
+    #[serde(default)]
+    pub keybindings: BTreeMap<String, String>,
+    #[serde(default = "default_true")]
+    pub restore_tabs_on_startup: bool,
+    #[serde(default = "default_true")]
+    pub close_to_tray: bool,
+    #[serde(default = "default_true")]
+    pub global_hotkey_enabled: bool,
+    #[serde(default = "default_global_hotkey")]
+    pub global_hotkey: String,
+    #[serde(default)]
+    pub archived_conversations_dir: Option<String>,
 }
 
 impl Default for UserPreferences {
@@ -56,6 +87,12 @@ impl Default for UserPreferences {
             preferred_python: None,
             saved_workspaces: Vec::new(),
             active_workspace_id: None,
+            keybindings: BTreeMap::new(),
+            restore_tabs_on_startup: true,
+            close_to_tray: true,
+            global_hotkey_enabled: true,
+            global_hotkey: default_global_hotkey(),
+            archived_conversations_dir: None,
         }
     }
 }
@@ -165,11 +202,21 @@ mod tests {
                 id: "ws-1".to_string(),
                 name: Some("实验空间".to_string()),
                 root_paths: vec![r"D:\proj_a".to_string(), r"E:\data_b".to_string()],
+                left_tab_paths: vec![r"D:\proj_a\README.md".to_string()],
+                left_active_path: Some(r"D:\proj_a\README.md".to_string()),
+                right_tab_paths: Vec::new(),
+                right_active_path: None,
+                split_mode: false,
             },
             SavedWorkspaceSession {
                 id: "ws-2".to_string(),
                 name: None,
                 root_paths: vec![r"D:\tools\viewer".to_string()],
+                left_tab_paths: Vec::new(),
+                left_active_path: None,
+                right_tab_paths: Vec::new(),
+                right_active_path: None,
+                split_mode: false,
             },
         ];
         prefs.active_workspace_id = Some("ws-1".to_string());

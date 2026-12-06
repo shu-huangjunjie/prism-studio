@@ -45,6 +45,7 @@ interface TopBarProps {
   onPickFile: () => void;
   onNewScratchpad: () => void;
   onOpenQuickSearch: () => void;
+  quickOpenShortcut?: string;
   activeDocKind: Exclude<DocKind, 'folder'> | null;
   consoleOpen: boolean;
   onToggleConsole: () => void;
@@ -88,6 +89,7 @@ export const TopBar: React.FC<TopBarProps> = ({
   onPickFile,
   onNewScratchpad,
   onOpenQuickSearch,
+  quickOpenShortcut = 'Ctrl+P',
   activeDocKind,
   consoleOpen,
   onToggleConsole,
@@ -682,7 +684,7 @@ export const TopBar: React.FC<TopBarProps> = ({
         <button
           type="button"
           onClick={onOpenQuickSearch}
-          title="快速跳转文件或输入 > 执行命令 (Ctrl+P / Ctrl+Shift+P)"
+          title={`快速跳转文件或输入 > 执行命令${quickOpenShortcut ? ` (${quickOpenShortcut})` : ''}`}
           aria-label="快速跳转文件或命令"
           className="flex items-center justify-between gap-2 px-2 py-1 rounded-lg border text-xs transition hover:opacity-90 lg:w-36 xl:w-44"
           style={{
@@ -697,16 +699,18 @@ export const TopBar: React.FC<TopBarProps> = ({
               跳转或命令...
             </span>
           </span>
-          <kbd
-            className="hidden xl:inline-block px-1 py-0.2 rounded text-[10px] font-mono border shrink-0"
-            style={{
-              backgroundColor: 'var(--dp-surface)',
-              borderColor: 'var(--dp-border)',
-              color: 'var(--dp-text-secondary)',
-            }}
-          >
-            Ctrl+P
-          </kbd>
+          {quickOpenShortcut && (
+            <kbd
+              className="hidden xl:inline-block px-1 py-0.2 rounded text-[10px] font-mono border shrink-0"
+              style={{
+                backgroundColor: 'var(--dp-surface)',
+                borderColor: 'var(--dp-border)',
+                color: 'var(--dp-text-secondary)',
+              }}
+            >
+              {quickOpenShortcut}
+            </kbd>
+          )}
         </button>
 
         <button

@@ -68,6 +68,7 @@ export interface ClientAutoSyncResult {
   new_conversation_count: number;
   message_count: number;
   title_update_count: number;
+  archive_state_change_count?: number;
   warnings: string[];
   synced_at: string;
 }
@@ -86,6 +87,7 @@ export interface AllHarnessSyncReport {
   total_synced_conversations: number;
   total_messages: number;
   total_title_updates: number;
+  total_archive_state_changes?: number;
   synced_at: string;
 }
 

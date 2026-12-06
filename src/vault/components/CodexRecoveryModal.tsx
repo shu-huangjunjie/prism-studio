@@ -52,33 +52,42 @@ export const CodexRecoveryModal: React.FC<CodexRecoveryModalProps> = ({
   const [collapsedProjects, setCollapsedProjects] = useState<Set<string>>(new Set());
   const [hiddenExpanded, setHiddenExpanded] = useState(false);
 
+  const activeCandidates = useMemo(
+    () => (report ? report.candidates.filter((c) => !c.archived) : []),
+    [report]
+  );
+  const archivedCount = useMemo(
+    () => (report ? report.candidates.filter((c) => c.archived).length : 0),
+    [report]
+  );
+
   // Initialize selection when report arrives
   const allHidden = useMemo(() => {
-    if (!report || !report.sidebar_projects || report.candidates.length === 0) return false;
-    return report.candidates.every((c) => c.codex_scope === 'hidden');
-  }, [report]);
+    if (!report || !report.sidebar_projects || activeCandidates.length === 0) return false;
+    return activeCandidates.every((c) => c.codex_scope === 'hidden');
+  }, [report, activeCandidates]);
 
   React.useEffect(() => {
     if (report) {
-      // By default select candidates that are new or have updates and that Codex lists.
+      // By default select active candidates that are new or have updates and that Codex lists.
       const initial = new Set(
-        report.candidates
+        activeCandidates
           .filter((c) => (!c.exists_locally || Boolean(c.has_updates)) && c.codex_scope !== 'hidden')
           .map((c) => c.thread_id)
       );
       setSelectedIds(initial);
-      // If every candidate landed in Hidden (e.g., Codex state file reset), expand automatically.
+      // If every active candidate landed in Hidden (e.g., Codex state file reset), expand automatically.
       const everyHidden =
         Boolean(report.sidebar_projects) &&
-        report.candidates.length > 0 &&
-        report.candidates.every((c) => c.codex_scope === 'hidden');
+        activeCandidates.length > 0 &&
+        activeCandidates.every((c) => c.codex_scope === 'hidden');
       setHiddenExpanded(everyHidden);
     }
-  }, [report]);
+  }, [report, activeCandidates]);
 
   const filteredCandidates = useMemo(() => {
     if (!report) return [];
-    let list = report.candidates;
+    let list = activeCandidates;
     if (hideExisting) {
       list = list.filter((c) => !c.exists_locally || Boolean(c.has_updates));
     }
@@ -200,6 +209,11 @@ export const CodexRecoveryModal: React.FC<CodexRecoveryModalProps> = ({
       widthClass="max-w-3xl"
     >
       <div className="flex flex-col gap-4 text-xs">
+        {archivedCount > 0 && (
+          <div className="px-3 py-2 rounded-xl border border-amber-500/25 bg-amber-500/8 text-[11px] text-amber-800 dark:text-amber-200">
+            已自动过滤 <strong>{archivedCount}</strong> 条在 Codex 中已归档的会话（它们已同步至专属归档文件夹，不显示在软件列表中）。
+          </div>
+        )}
         {/* Diagnostics / Format Warning Banner */}
         {hasDiagnostics && (
           <div className="rounded-2xl border border-amber-300/80 dark:border-amber-500/35 bg-amber-50/85 dark:bg-amber-500/10 p-3 flex items-start justify-between gap-3">

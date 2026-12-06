@@ -24,4 +24,15 @@ export interface AppPathsInfo {
   database: string;
   backups: string;
   logs: string;
+  archived_conversations?: string;
+}
+
+export interface ArchivedFolderStatus {
+  folder_path: string;
+  default_folder_path: string;
+  is_custom: boolean;
+  archived_count: number;
+  written_files: number;
+  removed_files: number;
+  counts_by_source: Record<string, number>;
 }

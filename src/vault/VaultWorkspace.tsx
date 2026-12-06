@@ -5,6 +5,7 @@ import {
   AntigravityCandidate,
   AntigravityPublishPreview,
   AntigravityRecoveryReport,
+  ArchivedFolderStatus,
   CanonicalMessage,
   ClaudeCandidate,
   ClaudePublishPreview,
@@ -124,7 +125,7 @@ export const VaultWorkspace: React.FC<VaultWorkspaceProps> = ({
   const conversationsRef = useRef<ConversationSummary[]>(conversations);
   conversationsRef.current = conversations;
   const [folderPins, setFolderPins] = useState<FolderPin[]>([]);
-  const [showArchived, setShowArchived] = useState(false);
+  const [archivedFolderStatus, setArchivedFolderStatus] = useState<ArchivedFolderStatus | null>(null);
   const listRequest = useRef(0);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   // Publishing selection (independent from deletion)
@@ -332,6 +333,16 @@ export const VaultWorkspace: React.FC<VaultWorkspaceProps> = ({
     setToasts((prev) => prev.filter((t) => t.id !== id));
   }, []);
 
+  const refreshArchivedFolderStatus = useCallback(async () => {
+    try {
+      const status = await api.getArchivedFolderStatus();
+      setArchivedFolderStatus(status);
+      return status;
+    } catch {
+      return null;
+    }
+  }, []);
+
   useEffect(() => {
     let cancelled = false;
     api.listFolderPins().then((pins) => {
@@ -339,10 +350,11 @@ export const VaultWorkspace: React.FC<VaultWorkspaceProps> = ({
     }).catch((err) => {
       if (!cancelled) addToast('error', `加载文件夹置顶失败：${errorMessage(err)}`);
     });
+    void refreshArchivedFolderStatus();
     return () => { cancelled = true; };
-  }, []);
+  }, [refreshArchivedFolderStatus]);
 
-  // Reload conversation list
+  // Reload conversation list (archived conversations stay in the dedicated folder and never appear in the app UI)
   const [detailRefreshSeq, setDetailRefreshSeq] = useState(0);
   const loadedConversationIdRef = useRef<string | null>(null);
 
@@ -358,14 +370,12 @@ export const VaultWorkspace: React.FC<VaultWorkspaceProps> = ({
           : Promise.resolve(null);
 
         if (currentQuery.trim()) {
-          list = await api.searchConversations(currentQuery.trim(), undefined, showArchived);
-        } else if (showArchived) {
-          const [active, archived] = await Promise.all([api.listConversations(), api.listConversations(true)]);
-          list = [...active, ...archived].sort((a, b) => b.updated_at.localeCompare(a.updated_at));
+          list = await api.searchConversations(currentQuery.trim(), undefined, false);
         } else {
-          list = await api.listConversations();
+          list = await api.listConversations(false);
         }
         await visibilityPromise;
+        void refreshArchivedFolderStatus();
         if (request !== listRequest.current) return;
         setConversations(list);
 
@@ -399,12 +409,12 @@ export const VaultWorkspace: React.FC<VaultWorkspaceProps> = ({
         if (request === listRequest.current) addToast('error', `加载会话列表失败：${errorMessage(err)}`);
       }
     },
-    [selectedId, showArchived, searchQuery, refreshCodexVisibility]
+    [selectedId, searchQuery, refreshCodexVisibility, refreshArchivedFolderStatus]
   );
 
   useEffect(() => {
     void reloadConversations();
-  }, [showArchived]);
+  }, []);
 
   // Synchronize selection when switching active source tab
   useEffect(() => {
@@ -489,7 +499,8 @@ export const VaultWorkspace: React.FC<VaultWorkspaceProps> = ({
             if (
               res.new_conversation_count > 0 ||
               res.message_count > 0 ||
-              res.title_update_count > 0
+              res.title_update_count > 0 ||
+              (res.archive_state_change_count ?? 0) > 0
             ) {
               anyChanges = true;
             }
@@ -1021,6 +1032,77 @@ export const VaultWorkspace: React.FC<VaultWorkspaceProps> = ({
     }
   };
 
+  // Archive to dedicated folder (hides from software UI and writes to archived-conversations folder)
+  const handleArchiveSingle = async (id: string, title: string) => {
+    try {
+      const status = await api.archiveConversations([id]);
+      setArchivedFolderStatus(status);
+      setPublishSelection((prev) => {
+        if (!prev.has(id)) return prev;
+        const next = new Set(prev);
+        next.delete(id);
+        return next;
+      });
+      addToast('success', `已归档「${title}」至专属文件夹：${status.folder_path}`);
+      await reloadConversations();
+    } catch (err) {
+      addToast('error', `归档会话失败：${errorMessage(err)}`);
+    }
+  };
+
+  const handleBatchArchive = async (ids: string[]) => {
+    if (ids.length === 0) return;
+    try {
+      const status = await api.archiveConversations(ids);
+      setArchivedFolderStatus(status);
+      const archivedSet = new Set(ids);
+      setPublishSelection((prev) => new Set([...prev].filter((id) => !archivedSet.has(id))));
+      addToast(
+        'success',
+        `已归档 ${ids.length} 个会话至专属文件夹：${status.folder_path}`
+      );
+      await reloadConversations();
+    } catch (err) {
+      addToast('error', `批量归档失败：${errorMessage(err)}`);
+    }
+  };
+
+  const handleOpenArchivedFolder = async () => {
+    try {
+      const status = await api.openArchivedConversationsFolder();
+      setArchivedFolderStatus(status);
+    } catch (err) {
+      addToast('error', `打开归档会话文件夹失败：${errorMessage(err)}`);
+    }
+  };
+
+  const handleBrowseArchivedFolderInWorkbench = async () => {
+    try {
+      const status = await api.syncArchivedConversationsFolder();
+      setArchivedFolderStatus(status);
+      onOpenInWorkbench({
+        action: 'open-workspace',
+        path: status.folder_path,
+        mode: 'new-workspace',
+      });
+    } catch (err) {
+      addToast('error', `在工作台打开归档文件夹失败：${errorMessage(err)}`);
+    }
+  };
+
+  const handleSyncArchivedFolder = async () => {
+    try {
+      const status = await api.syncArchivedConversationsFolder();
+      setArchivedFolderStatus(status);
+      addToast(
+        'success',
+        `已同步专属归档文件夹（共 ${status.archived_count} 条已归档会话）：${status.folder_path}`
+      );
+    } catch (err) {
+      addToast('error', `同步归档文件夹失败：${errorMessage(err)}`);
+    }
+  };
+
   // Delete
   const handleDeleteSingle = (id: string, title: string) => {
     setDeleteDialog({
@@ -1448,8 +1530,11 @@ export const VaultWorkspace: React.FC<VaultWorkspaceProps> = ({
               autoSyncClients={autoSyncClients}
               onToggleAutoSync={handleToggleAutoSync}
               onOpenCodexSnapshots={() => setCodexSnapshotsModalOpen(true)}
-              showArchived={showArchived}
-              onShowArchivedChange={setShowArchived}
+              archivedCount={archivedFolderStatus?.archived_count ?? 0}
+              archivedFolderPath={archivedFolderStatus?.folder_path ?? null}
+              onOpenArchivedFolder={handleOpenArchivedFolder}
+              onBrowseArchivedFolderInPrism={handleBrowseArchivedFolderInWorkbench}
+              onSyncArchivedFolder={handleSyncArchivedFolder}
             />
             <div className="flex-1 flex overflow-hidden">
               <Sidebar
@@ -1463,6 +1548,7 @@ export const VaultWorkspace: React.FC<VaultWorkspaceProps> = ({
                 onToggleProjectPublishSelection={toggleProjectPublishSelection}
                 onClearSelection={handleClearSelection}
                 onBatchExportMarkdown={handleBatchExportMarkdown}
+                onBatchArchive={handleBatchArchive}
                 onBatchDelete={handleBatchDelete}
                 onOpenFolder={handleOpenFolder}
                 onOpenVSCode={handleOpenVSCode}
@@ -1470,6 +1556,7 @@ export const VaultWorkspace: React.FC<VaultWorkspaceProps> = ({
                 onReadConversationInPrism={handleReadConversationInPrism}
                 onHandoff={(conv) => setHandoffConv(conv)}
                 onRename={handleRename}
+                onArchive={handleArchiveSingle}
                 onDelete={handleDeleteSingle}
                 onSetPinned={handleSetPinned}
                 folderPins={folderPins}
@@ -1492,6 +1579,7 @@ export const VaultWorkspace: React.FC<VaultWorkspaceProps> = ({
                 messages={messages}
                 isLoading={isLoadingMessages}
                 onRename={handleRename}
+                onArchive={handleArchiveSingle}
                 onDelete={handleDeleteSingle}
                 onExportMarkdown={handleExportMarkdown}
                 onExportJson={handleExportJson}

@@ -14,6 +14,7 @@ import {
   Folder,
   FolderOpen,
   FolderPlus,
+  GitBranch,
   Layers,
   Loader2,
   RefreshCw,
@@ -36,6 +37,7 @@ import {
 } from '@/api/client';
 import { AiSessionsPanel } from '@/components/AiSessionsPanel';
 import { FileBadge } from '@/components/FileBadge';
+import { GitPanel } from '@/components/GitPanel';
 import type {
   AiSessionMarkdownPayload,
   FileDescriptor,
@@ -52,7 +54,7 @@ import {
   WORKSPACE_ACCENTS,
 } from '@/utils/workspaceUtils';
 
-export type SidebarTabMode = 'explorer' | 'search' | 'ai-sessions';
+export type SidebarTabMode = 'explorer' | 'search' | 'ai-sessions' | 'git';
 
 interface SidebarProps {
   workspaceTrees: FileTreeNode[];
@@ -1568,9 +1570,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
       className="shrink-0 border-r flex h-full select-none relative"
     >
       <div className="flex-1 flex flex-col min-w-0 h-full">
-        {/* Mode Switcher: Explorer vs Full-Text Search vs AI Sessions */}
+        {/* Mode Switcher: Explorer vs Full-Text Search vs AI Sessions vs Git */}
         <div
-          className="grid grid-cols-3 border-b text-xs font-semibold shrink-0"
+          className="grid grid-cols-4 border-b text-xs font-semibold shrink-0"
           style={{ borderColor: 'var(--dp-border)' }}
         >
           <button
@@ -1630,6 +1632,24 @@ export const Sidebar: React.FC<SidebarProps> = ({
           >
             <Sparkles className="w-3.5 h-3.5 shrink-0" />
             <span className="truncate">AI 会话</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => onChangeMode('git')}
+            title="查看工作区 Git 变更状态、Diff 对比与快捷提交推送"
+            className="py-2 px-1 flex items-center justify-center gap-1 border-b-2 transition min-w-0"
+            style={{
+              borderColor: mode === 'git' ? 'var(--dp-accent)' : 'transparent',
+              color:
+                mode === 'git'
+                  ? 'var(--dp-accent)'
+                  : 'var(--dp-text-secondary)',
+              backgroundColor:
+                mode === 'git' ? 'var(--dp-surface)' : 'transparent',
+            }}
+          >
+            <GitBranch className="w-3.5 h-3.5 shrink-0" />
+            <span className="truncate">Git</span>
           </button>
         </div>
 
@@ -2338,6 +2358,12 @@ export const Sidebar: React.FC<SidebarProps> = ({
               )}
             </div>
           </div>
+        ) : mode === 'git' ? (
+          <GitPanel
+            rootPaths={workspaceTrees.map((t) => t.path)}
+            activeRootPath={activeRootPath}
+            onOpenFilePath={onOpenRecentFile}
+          />
         ) : (
           <AiSessionsPanel
             rootPaths={workspaceTrees.map((t) => t.path)}

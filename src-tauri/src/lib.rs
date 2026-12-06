@@ -12,24 +12,36 @@ mod folder_picker;
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
-use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
+use tauri::{
+    menu::{MenuBuilder, MenuItemBuilder},
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+    Emitter, Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent,
+};
 
 use paths::AppPaths;
 use persistence::{Database, Repository};
 use prism::asset_server::AssetServer;
 use prism::bridge::{PrismBridgeAction, PrismBridgeQueue};
+use prism::global_hotkey::GlobalHotkeyManager;
 use prism::paths::AppPaths as PrismAppPaths;
 use prism::runner::RunnerManager;
+use prism::terminal::InteractiveTerminalManager;
 use prism::watcher::WorkspaceWatcherManager;
 
 pub struct PrismState {
     pub paths: PrismAppPaths,
     pub asset_server: AssetServer,
     pub runner: RunnerManager,
+    pub terminal: Arc<InteractiveTerminalManager>,
     pub watcher: WorkspaceWatcherManager,
     pub bridge_queue: Arc<PrismBridgeQueue>,
     pub webview_slot_lock: Mutex<Option<File>>,
+    pub close_to_tray: Arc<AtomicBool>,
+    pub global_hotkey: Arc<GlobalHotkeyManager>,
 }
 
 pub struct AppState {
@@ -63,20 +75,37 @@ fn initialize(initial_prism_actions: Vec<PrismBridgeAction>) -> Result<AppState,
     let database = Arc::new(database);
 
     // Run non-critical startup maintenance (stale recovery, daily backup, Codex title refresh,
-    // and daily Codex index health snapshot) in a background thread so cold start stays instant.
+    // fast client archive-state sync -> dedicated archived folder, and daily Codex snapshot)
+    // in a background thread so cold start stays instant.
     {
         let bg_db = database.clone();
         let bg_codex_home = vault_paths.codex_home();
+        let bg_agy_home = vault_paths.antigravity_home();
         let bg_backups = vault_paths.backups.clone();
+        let bg_vault_paths = vault_paths.clone();
+        let bg_prism_paths = prism_paths.clone();
         std::thread::spawn(move || {
             let _ = Repository::new(&bg_db).recover_stale_requests();
             let _ = bg_db.backup_if_needed();
             let _ = services::CodexSnapshotService::new(Some(&bg_codex_home), &bg_backups)
                 .create_daily_snapshot_if_needed();
-            let _ = services::CodexRecoveryService::new(&bg_db, Some(&bg_codex_home))
-                .refresh_existing_titles();
+            let codex_svc = services::CodexRecoveryService::new(&bg_db, Some(&bg_codex_home));
+            let _ = codex_svc.refresh_existing_titles();
+            let _ = codex_svc.sync_existing_archive_states_fast();
+            let _ = services::AntigravityRecoveryService::new(&bg_db, Some(&bg_agy_home))
+                .sync_existing_archive_states_fast();
+            let _ = commands::system_commands::sync_archived_folder_for_paths(
+                &bg_db,
+                &bg_vault_paths,
+                &bg_prism_paths,
+            );
         });
     }
+
+    let boot_prefs = prism_paths.load_preferences();
+    let close_to_tray = Arc::new(AtomicBool::new(boot_prefs.close_to_tray));
+    let global_hotkey = Arc::new(GlobalHotkeyManager::default());
+    let terminal = Arc::new(InteractiveTerminalManager::default());
 
     Ok(AppState {
         paths: vault_paths,
@@ -86,9 +115,12 @@ fn initialize(initial_prism_actions: Vec<PrismBridgeAction>) -> Result<AppState,
             paths: prism_paths,
             asset_server,
             runner,
+            terminal,
             watcher,
             bridge_queue: prism_bridge_queue,
             webview_slot_lock: Mutex::new(None),
+            close_to_tray,
+            global_hotkey,
         },
     })
 }
@@ -202,6 +234,84 @@ fn report_startup_error(message: &str) {
     }
 }
 
+fn show_and_focus_main_window(app: &tauri::AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+}
+
+fn toggle_main_window_visibility(app: &tauri::AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let visible = win.is_visible().unwrap_or(false);
+        let minimized = win.is_minimized().unwrap_or(false);
+        let focused = win.is_focused().unwrap_or(false);
+        if visible && !minimized && focused {
+            let _ = win.hide();
+        } else {
+            let _ = win.unminimize();
+            let _ = win.show();
+            let _ = win.set_focus();
+        }
+    }
+}
+
+fn setup_system_tray(app: &mut tauri::App) {
+    let Ok(show_item) =
+        MenuItemBuilder::with_id("tray-show", "显示 棱镜工坊 PrismStudio").build(app)
+    else {
+        return;
+    };
+    let Ok(settings_item) =
+        MenuItemBuilder::with_id("tray-settings", "打开设置与快捷键").build(app)
+    else {
+        return;
+    };
+    let Ok(quit_item) = MenuItemBuilder::with_id("tray-quit", "退出 PrismStudio").build(app)
+    else {
+        return;
+    };
+    let Ok(menu) = MenuBuilder::new(app)
+        .items(&[&show_item, &settings_item, &quit_item])
+        .build()
+    else {
+        return;
+    };
+
+    let mut builder = TrayIconBuilder::with_id("prism-main-tray")
+        .tooltip("棱镜工坊 PrismStudio")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app_handle, event| match event.id().as_ref() {
+            "tray-show" => show_and_focus_main_window(app_handle),
+            "tray-settings" => {
+                show_and_focus_main_window(app_handle);
+                let _ = app_handle.emit("prism-open-settings", "shortcuts");
+            }
+            "tray-quit" => {
+                app_handle.state::<AppState>().prism.terminal.stop_all();
+                app_handle.exit(0);
+            }
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                show_and_focus_main_window(tray.app_handle());
+            }
+        });
+
+    if let Some(icon) = app.default_window_icon().cloned() {
+        builder = builder.icon(icon);
+    }
+    let _ = builder.build(app);
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let initial_actions = match prism::bridge::parse_startup_or_forward_to_running_prism() {
@@ -227,12 +337,42 @@ pub fn run() {
         .manage(state)
         .setup(move |app| {
             create_resilient_main_window(app)?;
+            setup_system_tray(app);
+
+            // Start native Windows global summon hotkey according to saved preferences
+            let boot_prefs = prism_paths.load_preferences();
+            let app_handle_for_hotkey = app.handle().clone();
+            app.state::<AppState>().prism.global_hotkey.start(
+                boot_prefs.global_hotkey_enabled,
+                boot_prefs.global_hotkey,
+                move || {
+                    toggle_main_window_visibility(&app_handle_for_hotkey);
+                },
+            );
+
             prism::bridge::start_single_instance_server(
                 app.handle().clone(),
                 &prism_paths,
                 prism_queue,
             );
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            if window.label() == "main" {
+                if let WindowEvent::CloseRequested { api, .. } = event {
+                    let close_to_tray = window
+                        .state::<AppState>()
+                        .prism
+                        .close_to_tray
+                        .load(Ordering::Relaxed);
+                    if close_to_tray {
+                        api.prevent_close();
+                        let _ = window.hide();
+                    } else {
+                        window.state::<AppState>().prism.terminal.stop_all();
+                    }
+                }
+            }
         })
         .invoke_handler(tauri::generate_handler![
             // ── PrismStudio Workbench commands ────────────────────────
@@ -256,6 +396,26 @@ pub fn run() {
             prism::commands::save_text_document,
             prism::commands::save_preferences,
             prism::commands::reveal_in_explorer,
+            prism::commands::get_office_engines_info,
+            prism::commands::get_office_cache_stats,
+            prism::commands::clear_office_preview_cache,
+            prism::commands::prepare_office_pdf_preview,
+            prism::commands::read_office_structured_preview,
+            prism::commands::get_context_menu_status,
+            prism::commands::set_context_menu_enabled,
+            prism::commands::get_global_hotkey_status,
+            prism::commands::set_global_hotkey_config,
+            prism::commands::set_close_to_tray,
+            prism::commands::start_interactive_terminal,
+            prism::commands::write_terminal_input,
+            prism::commands::stop_interactive_terminal,
+            prism::commands::get_workspace_git_status,
+            prism::commands::get_git_file_diff,
+            prism::commands::git_stage_file,
+            prism::commands::git_unstage_file,
+            prism::commands::git_commit_changes,
+            prism::commands::git_sync_remote,
+            prism::commands::save_binary_file,
             prism::commands::open_file_in_system,
             prism::commands::create_workspace_item,
             prism::commands::rename_workspace_item,
@@ -275,6 +435,7 @@ pub fn run() {
             commands::get_conversation,
             commands::rename_conversation,
             commands::set_archived,
+            commands::archive_conversations,
             commands::set_pinned,
             commands::list_folder_pins,
             commands::set_folder_pinned,
@@ -380,6 +541,10 @@ pub fn run() {
             commands::execute_import,
             commands::backup_database,
             commands::sync_all_harnesses,
+            commands::get_archived_folder_status,
+            commands::sync_archived_conversations_folder,
+            commands::set_archived_conversations_dir,
+            commands::open_archived_conversations_folder,
             commands::get_machine_name,
             commands::export_machine_archive,
             commands::import_machine_archive,

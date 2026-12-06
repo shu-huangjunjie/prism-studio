@@ -35,6 +35,8 @@ pub struct AntigravityCandidate {
     pub exists_locally: bool,
     #[serde(default)]
     pub has_updates: bool,
+    #[serde(default)]
+    pub archived: bool,
     pub transcript_path: String,
     pub has_full_transcript: bool,
 }
@@ -135,6 +137,110 @@ impl<'a> AntigravityRecoveryService<'a> {
         projects
     }
 
+    /// Parses top-level `archived: true` / `archived: false` in an Antigravity `.pbtxt`
+    /// annotation file while ignoring quoted string contents and nested message blocks.
+    pub fn parse_pbtxt_archived(content: &str) -> Option<bool> {
+        let bytes = content.as_bytes();
+        let len = bytes.len();
+        let mut i = 0usize;
+        let mut brace_depth = 0usize;
+        let mut result: Option<bool> = None;
+
+        while i < len {
+            let b = bytes[i];
+            if b == b'"' {
+                i += 1;
+                while i < len {
+                    if bytes[i] == b'\\' {
+                        i = (i + 2).min(len);
+                    } else if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+                continue;
+            }
+            if b == b'#' {
+                while i < len && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            if b == b'{' {
+                brace_depth += 1;
+                i += 1;
+                continue;
+            }
+            if b == b'}' {
+                brace_depth = brace_depth.saturating_sub(1);
+                i += 1;
+                continue;
+            }
+            if brace_depth == 0 && (b.is_ascii_alphabetic() || b == b'_') {
+                let start = i;
+                while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                let ident = &content[start..i];
+                if ident == "archived" {
+                    let mut j = i;
+                    while j < len && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if j < len && bytes[j] == b':' {
+                        j += 1;
+                        while j < len && bytes[j].is_ascii_whitespace() {
+                            j += 1;
+                        }
+                        let val_start = j;
+                        while j < len && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                            j += 1;
+                        }
+                        match &content[val_start..j] {
+                            "true" | "True" | "TRUE" | "1" => result = Some(true),
+                            "false" | "False" | "FALSE" | "0" => result = Some(false),
+                            _ => {}
+                        }
+                        i = j;
+                    }
+                }
+                continue;
+            }
+            i += 1;
+        }
+        result
+    }
+
+    /// Reads `<antigravity_home>/annotations/*.pbtxt` and returns the set of conversation IDs
+    /// whose annotation marks `archived: true`.
+    pub fn read_archived_annotations(&self) -> HashSet<String> {
+        let mut archived = HashSet::new();
+        let ann_dir = self.antigravity_home.join("annotations");
+        let Ok(entries) = std::fs::read_dir(&ann_dir) else {
+            return archived;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            if path.extension().and_then(|e| e.to_str()) != Some("pbtxt") {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if let Ok(raw) = std::fs::read_to_string(&path) {
+                if Self::parse_pbtxt_archived(&raw) == Some(true) {
+                    archived.insert(stem.to_string());
+                }
+            }
+        }
+        archived
+    }
+
     /// 扫描 Antigravity 历史会话（包含数据库索引与 brain 目录全量兜底）
     pub fn scan(&self) -> AntigravityRecoveryReport {
         let repo = Repository::new(self.db);
@@ -143,6 +249,7 @@ impl<'a> AntigravityRecoveryService<'a> {
         let mut seen_cids: HashSet<String> = HashSet::new();
         let mut excluded_count = 0;
 
+        let archived_cids = self.read_archived_annotations();
         let excluded_ids = repo
             .excluded_source_ids(Self::SOURCE_TYPE)
             .unwrap_or_default();
@@ -302,6 +409,7 @@ impl<'a> AntigravityRecoveryService<'a> {
                                     })
                                     .unwrap_or(false);
 
+                                let is_archived = archived_cids.contains(&cid);
                                 seen_cids.insert(cid.clone());
                                 candidates.push(AntigravityCandidate {
                                     conversation_id: cid.clone(),
@@ -313,6 +421,7 @@ impl<'a> AntigravityRecoveryService<'a> {
                                     status,
                                     exists_locally,
                                     has_updates,
+                                    archived: is_archived,
                                     transcript_path: chosen_transcript
                                         .to_string_lossy()
                                         .to_string(),
@@ -386,6 +495,7 @@ impl<'a> AntigravityRecoveryService<'a> {
                             )
                         })
                         .unwrap_or(false);
+                    let is_archived = archived_cids.contains(&cid);
                     seen_cids.insert(cid.clone());
                     candidates.push(AntigravityCandidate {
                         conversation_id: cid.clone(),
@@ -397,6 +507,7 @@ impl<'a> AntigravityRecoveryService<'a> {
                         status: "DONE".to_string(),
                         exists_locally,
                         has_updates,
+                        archived: is_archived,
                         transcript_path: chosen_transcript.to_string_lossy().to_string(),
                         has_full_transcript: has_full,
                     });
@@ -430,24 +541,71 @@ impl<'a> AntigravityRecoveryService<'a> {
             .unwrap_or(0)
     }
 
+    /// Synchronizes Antigravity `annotations/*.pbtxt` archive status into the local database
+    /// so archived conversations disappear from PrismStudio's active UI while preserving
+    /// conversations that were manually archived inside PrismStudio.
+    pub fn sync_archived_states(&self, candidates: &[AntigravityCandidate]) -> (usize, usize) {
+        let repo = Repository::new(self.db);
+        let mut states: HashMap<String, bool> = HashMap::new();
+        for c in candidates {
+            states.insert(c.conversation_id.clone(), c.archived);
+        }
+        for cid in self.read_archived_annotations() {
+            states.insert(cid, true);
+        }
+        repo.sync_client_archive_states(Self::SOURCE_TYPE, &states)
+            .unwrap_or((0, 0))
+    }
+
+    /// Lightweight startup/background sync of archive flags from `annotations/*.pbtxt`
+    /// without scanning transcripts.
+    pub fn sync_existing_archive_states_fast(&self) -> (usize, usize) {
+        let repo = Repository::new(self.db);
+        let imported = repo
+            .imported_source_ids(Self::SOURCE_TYPE)
+            .unwrap_or_default();
+        if imported.is_empty() {
+            return (0, 0);
+        }
+        let archived_cids = self.read_archived_annotations();
+        let states: HashMap<String, bool> = imported
+            .into_iter()
+            .map(|cid| {
+                let is_arch = archived_cids.contains(&cid);
+                (cid, is_arch)
+            })
+            .collect();
+        repo.sync_client_archive_states(Self::SOURCE_TYPE, &states)
+            .unwrap_or((0, 0))
+    }
+
     /// Read-only background incremental sync: scans Antigravity and imports any new or
     /// updated conversations (respecting excluded IDs) without touching Antigravity's files.
+    /// Archived Antigravity conversations are synced directly with `archived = 1` so they stay
+    /// hidden from the UI and are exported cleanly into the dedicated archived folder.
     pub fn auto_sync(&self) -> crate::services::ClientAutoSyncResult {
         let report = self.scan();
         let mut warnings = report.warnings.clone();
+        let (newly_archived, newly_unarchived) = self.sync_archived_states(&report.candidates);
         let title_synced = self.sync_existing_titles(&report.candidates);
 
-        let to_sync: Vec<AntigravityCandidate> = report
+        let active_to_sync: Vec<AntigravityCandidate> = report
             .candidates
             .iter()
-            .filter(|c| !c.exists_locally || c.has_updates)
+            .filter(|c| !c.archived && (!c.exists_locally || c.has_updates))
+            .cloned()
+            .collect();
+        let archived_to_sync: Vec<AntigravityCandidate> = report
+            .candidates
+            .iter()
+            .filter(|c| c.archived && (!c.exists_locally || c.has_updates))
             .cloned()
             .collect();
 
-        let (synced_convs, new_convs, messages, rec_title_updates) = if to_sync.is_empty() {
+        let (synced_convs, new_convs, messages, rec_title_updates) = if active_to_sync.is_empty() {
             (0, 0, 0, 0)
         } else {
-            let res = self.recover(&to_sync);
+            let res = self.recover(&active_to_sync);
             warnings.extend(res.warnings);
             (
                 res.conversation_count,
@@ -457,12 +615,20 @@ impl<'a> AntigravityRecoveryService<'a> {
             )
         };
 
+        let archived_imported = if archived_to_sync.is_empty() {
+            0
+        } else {
+            let res = self.recover(&archived_to_sync);
+            res.conversation_count
+        };
+
         crate::services::ClientAutoSyncResult {
-            scanned_count: report.candidates.len(),
+            scanned_count: report.candidates.iter().filter(|c| !c.archived).count(),
             synced_conversation_count: synced_convs,
             new_conversation_count: new_convs,
             message_count: messages,
             title_update_count: title_synced + rec_title_updates,
+            archive_state_change_count: newly_archived + newly_unarchived + archived_imported,
             warnings,
             synced_at: chrono::Utc::now().to_rfc3339(),
         }
@@ -562,7 +728,8 @@ impl<'a> AntigravityRecoveryService<'a> {
                 candidate.project_path.as_deref(),
                 Self::SOURCE_KIND,
             ) {
-                Ok((_id, inserted, created, title_updated)) => {
+                Ok((conv_id, inserted, created, title_updated)) => {
+                    let _ = repo.set_client_archived(&conv_id, candidate.archived);
                     conversations += 1;
                     if created {
                         new_conversations += 1;
@@ -812,6 +979,7 @@ mod tests {
             status: "CASCADE_RUN_STATUS_IDLE".to_string(),
             exists_locally: false,
             has_updates: false,
+            archived: false,
             transcript_path: transcript_path.to_string_lossy().to_string(),
             has_full_transcript: false,
         };
@@ -825,6 +993,96 @@ mod tests {
         let search_res = repo.search_conversations("Antigravity", 10).unwrap();
         assert_eq!(search_res.len(), 1);
         assert_eq!(search_res[0].source_kind, "antigravity");
+
+        let _ = std::fs::remove_dir_all(&test_dir);
+    }
+
+    #[test]
+    fn test_parse_pbtxt_archived_and_sync_state() {
+        assert_eq!(
+            AntigravityRecoveryService::parse_pbtxt_archived(
+                r#"title:"261203-Particle Twin-v2-agy"  archived:true  archival_status_timestamp:{seconds:1796}"#
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            AntigravityRecoveryService::parse_pbtxt_archived(
+                r#"title:"261203-Particle Twin-v1-agy"  archived:false  archival_status_timestamp:{seconds:1796}"#
+            ),
+            Some(false)
+        );
+        // Must ignore archived:true inside quoted title text or nested blocks
+        assert_eq!(
+            AntigravityRecoveryService::parse_pbtxt_archived(
+                r#"title:"mention archived:true inside quotes" meta:{archived:true}"#
+            ),
+            None
+        );
+
+        let test_dir = std::env::temp_dir().join(format!("cv_test_ag_arch_{}", uuid::Uuid::new_v4()));
+        let ann_dir = test_dir.join("annotations");
+        let logs_dir = test_dir
+            .join("brain")
+            .join("conv-archived-1")
+            .join(".system_generated")
+            .join("logs");
+        let logs_active = test_dir
+            .join("brain")
+            .join("conv-active-1")
+            .join(".system_generated")
+            .join("logs");
+        std::fs::create_dir_all(&ann_dir).unwrap();
+        std::fs::create_dir_all(&logs_dir).unwrap();
+        std::fs::create_dir_all(&logs_active).unwrap();
+
+        let sample_log = concat!(
+            r#"{"step_index":0,"type":"USER_INPUT","content":"<USER_REQUEST>测试归档过滤</USER_REQUEST>","created_at":"2026-12-06T08:00:00Z"}"#,
+            "\n",
+            r#"{"step_index":1,"type":"PLANNER_RESPONSE","content":"已收到测试。","created_at":"2026-12-06T08:00:02Z"}"#,
+            "\n"
+        );
+        std::fs::write(logs_dir.join("transcript.jsonl"), sample_log).unwrap();
+        std::fs::write(logs_active.join("transcript.jsonl"), sample_log).unwrap();
+        std::fs::write(
+            ann_dir.join("conv-archived-1.pbtxt"),
+            r#"title:"Archived One" archived:true"#,
+        )
+        .unwrap();
+        std::fs::write(
+            ann_dir.join("conv-active-1.pbtxt"),
+            r#"title:"Active One" archived:false"#,
+        )
+        .unwrap();
+
+        let db = Database::new(&test_dir.join("conversations.db"), &test_dir.join("backups")).unwrap();
+        let service = AntigravityRecoveryService::new(&db, Some(&test_dir));
+        let sync = service.auto_sync();
+        assert_eq!(sync.new_conversation_count, 1);
+        assert_eq!(sync.archive_state_change_count, 1);
+
+        let repo = Repository::new(&db);
+        let active_list = repo.list_conversations(false, None).unwrap();
+        let archived_list = repo.list_conversations(true, None).unwrap();
+        assert_eq!(active_list.len(), 1);
+        assert_eq!(archived_list.len(), 1);
+
+        // User unarchives conv-archived-1 in Antigravity -> restored cleanly on next sync
+        std::fs::write(
+            ann_dir.join("conv-archived-1.pbtxt"),
+            r#"title:"Archived One" archived:false"#,
+        )
+        .unwrap();
+        let sync2 = service.auto_sync();
+        assert!(sync2.archive_state_change_count >= 1);
+        assert_eq!(repo.list_conversations(false, None).unwrap().len(), 2);
+        assert_eq!(repo.list_conversations(true, None).unwrap().len(), 0);
+
+        // User manually archives conv-active-1 inside PrismStudio -> stays archived even if client says false
+        let target_id = repo.list_conversations(false, None).unwrap()[0].id.clone();
+        repo.set_archived(&target_id, true).unwrap();
+        let _ = service.auto_sync();
+        assert_eq!(repo.list_conversations(false, None).unwrap().len(), 1);
+        assert_eq!(repo.list_conversations(true, None).unwrap().len(), 1);
 
         let _ = std::fs::remove_dir_all(&test_dir);
     }

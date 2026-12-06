@@ -1,8 +1,10 @@
 use tauri::State;
 
 use super::run_blocking;
+use super::system_commands::sync_archived_folder_for_paths;
 use crate::domain::{CanonicalMessage, Conversation, ConversationSummary};
 use crate::persistence::{Repository, ResetScope, ResetSummary};
+use crate::services::ArchivedFolderStatus;
 use crate::AppState;
 
 #[tauri::command]
@@ -68,10 +70,33 @@ pub async fn set_archived(
     archived: bool,
 ) -> Result<bool, String> {
     let db = state.database.clone();
+    let vault_paths = state.paths.clone();
+    let prism_paths = state.prism.paths.clone();
+    run_blocking(move || {
+        let updated = Repository::new(&db)
+            .set_archived(&id, archived)
+            .map_err(|e| e.to_string())?;
+        if updated {
+            let _ = sync_archived_folder_for_paths(&db, &vault_paths, &prism_paths);
+        }
+        Ok(updated)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn archive_conversations(
+    state: State<'_, AppState>,
+    ids: Vec<String>,
+) -> Result<ArchivedFolderStatus, String> {
+    let db = state.database.clone();
+    let vault_paths = state.paths.clone();
+    let prism_paths = state.prism.paths.clone();
     run_blocking(move || {
         Repository::new(&db)
-            .set_archived(&id, archived)
-            .map_err(|e| e.to_string())
+            .set_archived_batch(&ids, true)
+            .map_err(|e| e.to_string())?;
+        sync_archived_folder_for_paths(&db, &vault_paths, &prism_paths)
     })
     .await
 }
@@ -94,10 +119,16 @@ pub async fn set_pinned(
 #[tauri::command]
 pub async fn delete_conversation(state: State<'_, AppState>, id: String) -> Result<bool, String> {
     let db = state.database.clone();
+    let vault_paths = state.paths.clone();
+    let prism_paths = state.prism.paths.clone();
     run_blocking(move || {
-        Repository::new(&db)
+        let deleted = Repository::new(&db)
             .delete_conversation(&id)
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        if deleted {
+            let _ = sync_archived_folder_for_paths(&db, &vault_paths, &prism_paths);
+        }
+        Ok(deleted)
     })
     .await
 }
@@ -108,10 +139,16 @@ pub async fn delete_conversations(
     ids: Vec<String>,
 ) -> Result<usize, String> {
     let db = state.database.clone();
+    let vault_paths = state.paths.clone();
+    let prism_paths = state.prism.paths.clone();
     run_blocking(move || {
-        Repository::new(&db)
+        let count = Repository::new(&db)
             .delete_conversations(&ids)
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        if count > 0 {
+            let _ = sync_archived_folder_for_paths(&db, &vault_paths, &prism_paths);
+        }
+        Ok(count)
     })
     .await
 }

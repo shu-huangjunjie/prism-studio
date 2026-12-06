@@ -169,6 +169,53 @@ const CODE_TEXT_EXTS = new Set([
   'tex',
 ]);
 
+const OFFICE_EXTS = new Set([
+  'ppt',
+  'pptx',
+  'pptm',
+  'pps',
+  'ppsx',
+  'ppsm',
+  'pot',
+  'potx',
+  'potm',
+  'odp',
+  'dps',
+  'doc',
+  'docx',
+  'docm',
+  'dot',
+  'dotx',
+  'rtf',
+  'odt',
+  'wps',
+  'xls',
+  'xlsx',
+  'xlsm',
+  'xlsb',
+  'xlt',
+  'xltx',
+  'ods',
+  'et',
+]);
+
+const VIDEO_EXTS = new Set([
+  'mp4',
+  'webm',
+  'mov',
+  'm4v',
+  'mkv',
+  'avi',
+  'ogv',
+  'ogg',
+  'mp3',
+  'wav',
+  'flac',
+  'm4a',
+]);
+
+const MODEL3D_EXTS = new Set(['stl', 'obj']);
+
 function inferDocKindFromPath(filePath: string): Exclude<DocKind, 'folder'> {
   const base = filePath.replace(/\//g, '\\').split('\\').pop() || '';
   const dotIdx = base.lastIndexOf('.');
@@ -177,6 +224,9 @@ function inferDocKindFromPath(filePath: string): Exclude<DocKind, 'folder'> {
   if (ext === 'html' || ext === 'htm') return 'html';
   if (ext === 'md' || ext === 'markdown' || ext === 'mdx') return 'markdown';
   if (IMAGE_EXTS.has(ext)) return 'image';
+  if (VIDEO_EXTS.has(ext)) return 'video';
+  if (MODEL3D_EXTS.has(ext)) return 'model3d';
+  if (OFFICE_EXTS.has(ext)) return 'office';
   if (CODE_TEXT_EXTS.has(ext)) return 'code';
   return 'file';
 }

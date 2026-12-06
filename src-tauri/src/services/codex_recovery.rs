@@ -115,6 +115,8 @@ pub struct CodexAutoSyncResult {
     pub new_conversation_count: usize,
     pub message_count: usize,
     pub title_update_count: usize,
+    #[serde(default)]
+    pub archive_state_change_count: usize,
     pub warnings: Vec<String>,
     pub synced_at: String,
 }
@@ -396,6 +398,7 @@ impl<'a> CodexRecoveryService<'a> {
                 })
                 .unwrap_or(false);
 
+            let is_archived = item.archived || archived_ids.contains(&item.thread_id);
             candidates.push(CodexThreadCandidate {
                 thread_id: item.thread_id.clone(),
                 title: if item.title.trim().is_empty() {
@@ -410,7 +413,7 @@ impl<'a> CodexRecoveryService<'a> {
                 model: item.model,
                 observed_providers: sorted_provs,
                 updated_at: item.updated_at,
-                archived: item.archived,
+                archived: is_archived,
                 source_indexes: sorted_srcs,
                 history_only,
                 codex_scope: placement.as_ref().map(|p| p.scope),
@@ -442,12 +445,51 @@ impl<'a> CodexRecoveryService<'a> {
         }
     }
 
+    /// Synchronizes Codex archived thread status (`state_5.sqlite` `archived = 1`)
+    /// into the local Vault database without overriding manual PrismStudio archives.
+    pub fn sync_archived_states(&self, candidates: &[CodexThreadCandidate]) -> (usize, usize) {
+        let repo = Repository::new(self.db);
+        let mut states: HashMap<String, bool> = HashMap::new();
+        for c in candidates {
+            states.insert(c.thread_id.clone(), c.archived);
+        }
+        for tid in self.archived_thread_ids() {
+            states.insert(tid, true);
+        }
+        repo.sync_client_archive_states(Self::SOURCE_TYPE, &states)
+            .unwrap_or((0, 0))
+    }
+
+    /// Lightweight startup sync of Codex archive flags without scanning every rollout.
+    pub fn sync_existing_archive_states_fast(&self) -> (usize, usize) {
+        let repo = Repository::new(self.db);
+        let imported = repo
+            .imported_source_ids(Self::SOURCE_TYPE)
+            .unwrap_or_default();
+        if imported.is_empty() {
+            return (0, 0);
+        }
+        let archived_ids = self.archived_thread_ids();
+        let states: HashMap<String, bool> = imported
+            .into_iter()
+            .map(|tid| {
+                let is_arch = archived_ids.contains(&tid);
+                (tid, is_arch)
+            })
+            .collect();
+        repo.sync_client_archive_states(Self::SOURCE_TYPE, &states)
+            .unwrap_or((0, 0))
+    }
+
     /// Read-only background incremental sync: scans Codex and automatically imports
     /// any new or updated visible threads (or non-archived threads when sidebar state
     /// is unavailable) without touching `~/.codex`.
+    /// Archived Codex threads are synced with `archived = 1` so they stay hidden from the UI
+    /// and are exported cleanly into the dedicated archived conversations folder.
     pub fn auto_sync_visible(&self) -> CodexAutoSyncResult {
         let report = self.scan();
         let mut warnings = report.warnings.clone();
+        let (newly_archived, newly_unarchived) = self.sync_archived_states(&report.candidates);
         let title_synced = self.sync_existing_titles(&report.candidates);
 
         let has_sidebar = report.sidebar_projects.is_some();
@@ -455,10 +497,13 @@ impl<'a> CodexRecoveryService<'a> {
             .candidates
             .iter()
             .filter(|c| {
+                if c.archived {
+                    return false;
+                }
                 if has_sidebar {
                     c.codex_scope != Some(CodexScope::Hidden)
                 } else {
-                    !c.archived
+                    true
                 }
             })
             .cloned()
@@ -467,6 +512,13 @@ impl<'a> CodexRecoveryService<'a> {
         let to_sync: Vec<CodexThreadCandidate> = visible_candidates
             .iter()
             .filter(|c| !c.exists_locally || c.has_updates)
+            .cloned()
+            .collect();
+
+        let archived_to_sync: Vec<CodexThreadCandidate> = report
+            .candidates
+            .iter()
+            .filter(|c| c.archived && (!c.exists_locally || c.has_updates))
             .cloned()
             .collect();
 
@@ -483,13 +535,21 @@ impl<'a> CodexRecoveryService<'a> {
             )
         };
 
+        let archived_imported = if archived_to_sync.is_empty() {
+            0
+        } else {
+            let res = self.recover(&archived_to_sync);
+            res.conversation_count
+        };
+
         CodexAutoSyncResult {
-            scanned_count: report.candidates.len(),
+            scanned_count: report.candidates.iter().filter(|c| !c.archived).count(),
             visible_count: visible_candidates.len(),
             synced_conversation_count: synced_convs,
             new_conversation_count: new_convs,
             message_count: messages,
             title_update_count: title_synced + rec_title_updates,
+            archive_state_change_count: newly_archived + newly_unarchived + archived_imported,
             warnings,
             synced_at: Utc::now().to_rfc3339(),
         }
@@ -623,7 +683,8 @@ impl<'a> CodexRecoveryService<'a> {
                 candidate.project_path.as_deref(),
                 "codex_main",
             ) {
-                Ok((_id, inserted, created, title_updated)) => {
+                Ok((conv_id, inserted, created, title_updated)) => {
+                    let _ = repo.set_client_archived(&conv_id, candidate.archived);
                     conversations += 1;
                     if created {
                         new_conversations += 1;

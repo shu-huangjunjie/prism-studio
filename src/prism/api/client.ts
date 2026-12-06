@@ -4,12 +4,20 @@ import type {
   AiSessionsQueryResult,
   BootstrapPayload,
   CompletionSymbolItem,
+  ContextMenuStatus,
   ExternalModuleSymbols,
   FileDescriptor,
   FileTextPreviewPayload,
   FileTreeNode,
   FormatCodeResult,
+  GitDiffPayload,
+  GitWorkspaceStatus,
+  GlobalHotkeyStatus,
   MarkdownDocument,
+  OfficeCacheStats,
+  OfficeEnginesInfo,
+  OfficePdfPreviewPayload,
+  OfficeStructuredPreview,
   PdfAnnotationDocument,
   PrismBridgeAction,
   RunCodeRequest,
@@ -330,6 +338,189 @@ export async function openInContextVault(
 export async function openFileInSystem(path: string): Promise<void> {
   if (!isTauriRuntime()) return;
   return invoke<void>('open_file_in_system', { path });
+}
+
+export async function saveBinaryFile(
+  filePath: string,
+  base64Data: string
+): Promise<SaveResult> {
+  if (!isTauriRuntime()) {
+    return {
+      path: filePath,
+      slashPath: filePath.replace(/\\/g, '/'),
+      name: filePath.split(/[\\/]/).pop() || filePath,
+      sizeBytes: base64Data.length,
+      modifiedMs: Date.now(),
+    };
+  }
+  return invoke<SaveResult>('save_binary_file', { filePath, base64Data });
+}
+
+export async function getContextMenuStatus(): Promise<ContextMenuStatus> {
+  if (!isTauriRuntime()) {
+    return { enabled: false, supported: true, executablePath: '', isDevBuild: true };
+  }
+  return invoke<ContextMenuStatus>('get_context_menu_status');
+}
+
+export async function setContextMenuEnabled(enabled: boolean): Promise<ContextMenuStatus> {
+  if (!isTauriRuntime()) {
+    return { enabled, supported: true, executablePath: '', isDevBuild: true };
+  }
+  return invoke<ContextMenuStatus>('set_context_menu_enabled', { enabled });
+}
+
+export async function getGlobalHotkeyStatus(): Promise<GlobalHotkeyStatus> {
+  if (!isTauriRuntime()) {
+    return { enabled: true, shortcut: 'Ctrl+Alt+Space', registered: true, error: null };
+  }
+  return invoke<GlobalHotkeyStatus>('get_global_hotkey_status');
+}
+
+export async function setGlobalHotkeyConfig(
+  enabled: boolean,
+  shortcut: string
+): Promise<GlobalHotkeyStatus> {
+  if (!isTauriRuntime()) {
+    return { enabled, shortcut, registered: enabled, error: null };
+  }
+  return invoke<GlobalHotkeyStatus>('set_global_hotkey_config', { enabled, shortcut });
+}
+
+export async function setCloseToTray(enabled: boolean): Promise<boolean> {
+  if (!isTauriRuntime()) return enabled;
+  return invoke<boolean>('set_close_to_tray', { enabled });
+}
+
+export async function startInteractiveTerminal(cwd?: string | null): Promise<string> {
+  if (!isTauriRuntime()) return 'mock-term-session';
+  return invoke<string>('start_interactive_terminal', { cwd: cwd ?? null });
+}
+
+export async function writeTerminalInput(sessionId: string, input: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  return invoke<void>('write_terminal_input', { sessionId, input });
+}
+
+export async function stopInteractiveTerminal(sessionId: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  return invoke<void>('stop_interactive_terminal', { sessionId });
+}
+
+export async function getWorkspaceGitStatus(rootPath: string): Promise<GitWorkspaceStatus> {
+  if (!isTauriRuntime()) {
+    return {
+      isGitRepo: false,
+      repoRoot: rootPath,
+      branch: '',
+      upstream: null,
+      ahead: 0,
+      behind: 0,
+      files: [],
+    };
+  }
+  return invoke<GitWorkspaceStatus>('get_workspace_git_status', { rootPath });
+}
+
+export async function getGitFileDiff(
+  rootPath: string,
+  relPath: string,
+  staged: boolean
+): Promise<GitDiffPayload> {
+  if (!isTauriRuntime()) {
+    return { path: relPath, staged, diff: '', isUntracked: false };
+  }
+  return invoke<GitDiffPayload>('get_git_file_diff', { rootPath, relPath, staged });
+}
+
+export async function gitStageFile(rootPath: string, relPath: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  return invoke<void>('git_stage_file', { rootPath, relPath });
+}
+
+export async function gitUnstageFile(rootPath: string, relPath: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  return invoke<void>('git_unstage_file', { rootPath, relPath });
+}
+
+export async function gitCommitChanges(
+  rootPath: string,
+  message: string,
+  stageAll = false
+): Promise<string> {
+  if (!isTauriRuntime()) return 'mock commit';
+  return invoke<string>('git_commit_changes', { rootPath, message, stageAll });
+}
+
+export async function gitSyncRemote(
+  rootPath: string,
+  action: 'pull' | 'push'
+): Promise<string> {
+  if (!isTauriRuntime()) return 'mock sync';
+  return invoke<string>('git_sync_remote', { rootPath, action });
+}
+
+export async function getOfficeEnginesInfo(): Promise<OfficeEnginesInfo> {
+  if (!isTauriRuntime()) {
+    return {
+      hasMsPowerpoint: false,
+      hasMsWord: false,
+      hasMsExcel: false,
+      wpsPptProgId: null,
+      wpsWordProgId: null,
+      wpsExcelProgId: null,
+      libreofficePath: null,
+    };
+  }
+  return invoke<OfficeEnginesInfo>('get_office_engines_info');
+}
+
+export async function getOfficeCacheStats(): Promise<OfficeCacheStats> {
+  if (!isTauriRuntime()) {
+    return { cacheDir: '', pdfCount: 0, totalBytes: 0 };
+  }
+  return invoke<OfficeCacheStats>('get_office_cache_stats');
+}
+
+export async function clearOfficePreviewCache(): Promise<OfficeCacheStats> {
+  if (!isTauriRuntime()) {
+    return { cacheDir: '', pdfCount: 0, totalBytes: 0 };
+  }
+  return invoke<OfficeCacheStats>('clear_office_preview_cache');
+}
+
+export async function prepareOfficePdfPreview(
+  filePath: string,
+  forceRefresh = false
+): Promise<OfficePdfPreviewPayload> {
+  if (!isTauriRuntime()) {
+    throw new Error('仅桌面端支持本地 Office 文档高清渲染');
+  }
+  return invoke<OfficePdfPreviewPayload>('prepare_office_pdf_preview', {
+    filePath,
+    forceRefresh,
+  });
+}
+
+export async function readOfficeStructuredPreview(
+  filePath: string
+): Promise<OfficeStructuredPreview> {
+  if (!isTauriRuntime()) {
+    return {
+      sourcePath: filePath,
+      extension: filePath.split('.').pop()?.toLowerCase() || '',
+      category: 'document',
+      title: filePath.split(/[\\/]/).pop() || filePath,
+      slides: [],
+      blocks: [],
+      sheets: [],
+      warnings: ['当前为浏览器演示环境，请在桌面客户端中打开本地办公文档。'],
+      truncated: false,
+    };
+  }
+  return invoke<OfficeStructuredPreview>('read_office_structured_preview', {
+    filePath,
+  });
 }
 
 export async function readFileTextPreview(

@@ -220,14 +220,14 @@ const TERMINAL_OPTIONS: QuickLaunchTerminal[] = [
 const RECENT_LIMIT_OPTIONS = [6, 10, 20, 0];
 
 function sourceKindToClient(sourceKind: string): AccountClient | null {
-  if (sourceKind === 'codex_main') return 'codex';
+  if (sourceKind === 'codex_main' || sourceKind === 'codex') return 'codex';
   if (sourceKind === 'claude') return 'claude';
   if (sourceKind === 'antigravity') return 'antigravity';
   return null;
 }
 
 function defaultTargetClient(sourceKind: string): AccountClient {
-  if (sourceKind === 'codex_main') return 'claude';
+  if (sourceKind === 'codex_main' || sourceKind === 'codex') return 'claude';
   if (sourceKind === 'claude') return 'codex';
   if (sourceKind === 'antigravity') return 'codex';
   return 'claude';
@@ -341,7 +341,7 @@ export const ConversationHandoffModal: React.FC<ConversationHandoffModalProps> =
   const [recentLimit, setRecentLimit] = useState<number>(10);
   const [followUpPrompt, setFollowUpPrompt] = useState<string>('');
   const [syncLatestFirst, setSyncLatestFirst] = useState<boolean>(true);
-  const [restartDesktop, setRestartDesktop] = useState<boolean>(true);
+  const [restartDesktop, setRestartDesktop] = useState<boolean>(false);
 
   const [tools, setTools] = useState<QuickLaunchTool[]>(FALLBACK_TOOLS);
   const [selectedToolId, setSelectedToolId] = useState<string>(
@@ -444,10 +444,10 @@ export const ConversationHandoffModal: React.FC<ConversationHandoffModalProps> =
   useEffect(() => {
     if (!selectedTool) return;
     setPathDraft(selectedTool.custom_path ?? selectedTool.detected_path ?? '');
-    // Only Codex desktop must be restarted: it keeps its sidebar state in memory and would
-    // overwrite the newly registered workspace. Restarting Antigravity/Claude would only
-    // interrupt the conversations the user currently has open.
-    setRestartDesktop(selectedTool.id === 'codex_app');
+    // Do not force-restart a running desktop client by default so active tasks are never
+    // interrupted; Codex/Claude deep links hot-load the injected session without restarting,
+    // and account switches still stop the desktop app automatically when required.
+    setRestartDesktop(false);
     if (selectedTool.category === 'ai_cli') {
       try {
         setCliCommand(localStorage.getItem(cliCmdStorageKey(selectedTool.id)) ?? '');
@@ -569,7 +569,11 @@ export const ConversationHandoffModal: React.FC<ConversationHandoffModalProps> =
       const copiedPrompt =
         prepareOnly || needsManualPaste || (!isCli && mode === 'compact');
       if (copiedPrompt && typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-        const textToCopy = isCli && prepareOnly ? res.cliCommand : res.clipboardPrompt;
+        const textToCopy = prepareOnly
+          ? isCli
+            ? res.cliCommand
+            : res.clipboardPrompt || res.cliCommand
+          : res.clipboardPrompt;
         if (textToCopy) {
           await navigator.clipboard.writeText(textToCopy).catch(() => {});
         }
@@ -609,10 +613,10 @@ export const ConversationHandoffModal: React.FC<ConversationHandoffModalProps> =
     }
   };
 
-  const copyText = async (text: string) => {
+  const copyText = async (text: string, toastMessage = h.promptCopiedToast) => {
     if (!text || typeof navigator === 'undefined' || !navigator.clipboard?.writeText) return;
     await navigator.clipboard.writeText(text).catch(() => {});
-    onToast('success', h.promptCopiedToast);
+    onToast('success', toastMessage);
   };
 
   const launchAgyInstead = async (res: HandoffResult) => {
@@ -693,14 +697,27 @@ export const ConversationHandoffModal: React.FC<ConversationHandoffModalProps> =
             )}
           {infoRow(
             h.resultSession,
-            <span className="font-semibold">
-              {res.sessionTitle}
+            <div className="flex items-center gap-2 flex-wrap">
+              <span className="font-semibold">
+                {res.sessionTitle}
+                {res.targetSessionId && (
+                  <span className="ml-2 font-mono text-[11px] font-normal text-slate-500 dark:text-slate-400">
+                    {res.targetSessionId}
+                  </span>
+                )}
+              </span>
               {res.targetSessionId && (
-                <span className="ml-2 font-mono text-[11px] font-normal text-slate-500 dark:text-slate-400">
-                  {res.targetSessionId}
+                <span
+                  className={`px-2 py-0.5 rounded-full text-[11px] font-semibold ${
+                    res.sessionReused
+                      ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-200'
+                      : 'bg-blue-100 text-blue-700 dark:bg-blue-500/20 dark:text-blue-200'
+                  }`}
+                >
+                  {res.sessionReused ? h.resultSessionReused : h.resultSessionCreated}
                 </span>
               )}
-            </span>,
+            </div>,
           )}
           {res.handoffFilePath &&
             infoRow(h.resultHandoffFile, <span className="font-mono">{res.handoffFilePath}</span>)}
@@ -736,6 +753,17 @@ export const ConversationHandoffModal: React.FC<ConversationHandoffModalProps> =
           </pre>
         )}
 
+        {!res.clipboardPrompt && res.deepLinkUri && res.mode === 'native' && res.cliCommand && (
+          <div className="flex flex-col gap-1.5 rounded-xl border border-slate-200/80 dark:border-slate-800 bg-slate-50/80 dark:bg-[#0d1422] px-3 py-2.5">
+            <span className="text-[11.5px] text-slate-500 dark:text-slate-400">
+              {h.desktopNativeCliFallbackHint}
+            </span>
+            <pre className="px-2.5 py-1.5 rounded-lg bg-slate-900 dark:bg-black/60 text-slate-100 font-mono text-[11.5px] whitespace-pre-wrap break-all border border-slate-800">
+              {res.cliCommand}
+            </pre>
+          </div>
+        )}
+
         <div className="flex items-center justify-end gap-2 pt-3 border-t border-slate-200 dark:border-slate-800 flex-wrap">
           {res.workingDir && (
             <Button
@@ -757,7 +785,7 @@ export const ConversationHandoffModal: React.FC<ConversationHandoffModalProps> =
               {h.useAgyCliBtn}
             </Button>
           )}
-          {res.clipboardPrompt && (
+          {res.clipboardPrompt ? (
             <Button
               size="sm"
               variant="secondary"
@@ -766,6 +794,17 @@ export const ConversationHandoffModal: React.FC<ConversationHandoffModalProps> =
             >
               {h.copyPromptBtn}
             </Button>
+          ) : (
+            res.cliCommand && (
+              <Button
+                size="sm"
+                variant="secondary"
+                icon={<Copy size={13} />}
+                onClick={() => void copyText(res.cliCommand, h.cliCmdCopiedToast)}
+              >
+                {h.copyCliCmdBtn}
+              </Button>
+            )
           )}
           <Button size="sm" variant="primary" icon={<Check size={13} />} onClick={onClose}>
             {h.doneBtn}
@@ -1044,15 +1083,27 @@ export const ConversationHandoffModal: React.FC<ConversationHandoffModalProps> =
           )}
 
           {isDesktop && (
-            <label className="inline-flex items-center gap-2 text-[11px] text-slate-600 dark:text-slate-300 select-none cursor-pointer">
-              <input
-                type="checkbox"
-                checked={restartDesktop}
-                onChange={(e) => setRestartDesktop(e.target.checked)}
-                className="cv-checkbox"
-              />
-              <span>{h.restartDesktopLabel}</span>
-            </label>
+            <div className="flex flex-col gap-1.5">
+              <label className="inline-flex items-center gap-2 text-[11px] text-slate-600 dark:text-slate-300 select-none cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={restartDesktop}
+                  onChange={(e) => setRestartDesktop(e.target.checked)}
+                  className="cv-checkbox"
+                />
+                <span>{h.restartDesktopLabel}</span>
+              </label>
+              {restartDesktop && selectedTool?.running && (
+                <div className="flex items-start gap-1.5 px-2.5 py-1.5 rounded-lg bg-amber-50 dark:bg-amber-500/10 border border-amber-200 dark:border-amber-500/30 text-[11px] text-amber-800 dark:text-amber-200">
+                  <AlertCircle size={13} className="mt-0.5 shrink-0" />
+                  <span>
+                    {interpolate(h.desktopRestartRunningWarning, {
+                      target: selectedTool.name,
+                    })}
+                  </span>
+                </div>
+              )}
+            </div>
           )}
         </div>
 

@@ -459,6 +459,7 @@ impl<'a> ClaudeRecoveryService<'a> {
             new_conversation_count: new_convs,
             message_count: messages,
             title_update_count: title_synced + rec_title_updates,
+            archive_state_change_count: 0,
             warnings,
             synced_at: chrono::Utc::now().to_rfc3339(),
         }

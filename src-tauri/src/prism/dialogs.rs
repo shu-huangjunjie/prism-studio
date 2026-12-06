@@ -102,12 +102,16 @@ fn show_file_dialog(owner: isize, initial_dir: &str) -> windows::core::Result<Op
                 pszSpec: PCWSTR(w!("*.*").as_ptr()),
             },
             COMDLG_FILTERSPEC {
-                pszName: PCWSTR(w!("文档与代码 (*.md;*.pdf;*.py;*.js;*.ts;*.ps1;*.rs;*.html;*.csv;*.json)").as_ptr()),
-                pszSpec: PCWSTR(w!("*.md;*.markdown;*.mdx;*.pdf;*.py;*.js;*.mjs;*.ts;*.ps1;*.bat;*.cmd;*.rs;*.json;*.toml;*.yaml;*.yml;*.html;*.htm;*.csv;*.log;*.txt").as_ptr()),
+                pszName: PCWSTR(w!("办公文档 (*.pptx;*.ppt;*.docx;*.doc;*.xlsx;*.xls;*.rtf;*.wps;*.et;*.dps;*.odt;*.odp;*.ods)").as_ptr()),
+                pszSpec: PCWSTR(w!("*.pptx;*.ppt;*.pptm;*.ppsx;*.docx;*.doc;*.docm;*.xlsx;*.xls;*.xlsm;*.xlsb;*.rtf;*.wps;*.et;*.dps;*.odt;*.odp;*.ods").as_ptr()),
             },
             COMDLG_FILTERSPEC {
-                pszName: PCWSTR(w!("图片与 3D 模型 (*.png;*.jpg;*.svg;*.stl;*.x_t;*.step;*.stp)").as_ptr()),
-                pszSpec: PCWSTR(w!("*.png;*.jpg;*.jpeg;*.gif;*.webp;*.svg;*.bmp;*.stl;*.x_t;*.x_b;*.step;*.stp;*.igs;*.iges;*.obj;*.ply;*.vtk").as_ptr()),
+                pszName: PCWSTR(w!("文档与代码 (*.md;*.pdf;*.pptx;*.docx;*.xlsx;*.py;*.js;*.ts;*.ps1;*.rs;*.html;*.csv;*.json)").as_ptr()),
+                pszSpec: PCWSTR(w!("*.md;*.markdown;*.mdx;*.pdf;*.pptx;*.ppt;*.docx;*.doc;*.xlsx;*.xls;*.rtf;*.wps;*.et;*.dps;*.py;*.js;*.mjs;*.ts;*.ps1;*.bat;*.cmd;*.rs;*.json;*.toml;*.yaml;*.yml;*.html;*.htm;*.csv;*.log;*.txt").as_ptr()),
+            },
+            COMDLG_FILTERSPEC {
+                pszName: PCWSTR(w!("图片、视频与 3D 模型 (*.png;*.jpg;*.mp4;*.webm;*.mov;*.stl;*.obj;*.step)").as_ptr()),
+                pszSpec: PCWSTR(w!("*.png;*.jpg;*.jpeg;*.gif;*.webp;*.svg;*.bmp;*.mp4;*.webm;*.mov;*.m4v;*.mkv;*.avi;*.mp3;*.wav;*.stl;*.obj;*.x_t;*.x_b;*.step;*.stp;*.igs;*.iges;*.ply;*.vtk").as_ptr()),
             },
             COMDLG_FILTERSPEC {
                 pszName: PCWSTR(w!("Markdown 文档 (*.md;*.markdown)").as_ptr()),

@@ -34,21 +34,26 @@ export const AntigravityRecoveryModal: React.FC<AntigravityRecoveryModalProps> =
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [collapsedProjects, setCollapsedProjects] = useState<Set<string>>(new Set());
 
-  // Initialize selection when report arrives (defaults to new or updated candidates)
+  // Initialize selection when report arrives (defaults to active new or updated candidates)
   React.useEffect(() => {
     if (report) {
       const initial = new Set(
         report.candidates
-          .filter((c) => !c.exists_locally || Boolean(c.has_updates))
+          .filter((c) => !c.archived && (!c.exists_locally || Boolean(c.has_updates)))
           .map((c) => c.conversation_id)
       );
       setSelectedIds(initial);
     }
   }, [report]);
 
+  const archivedCount = useMemo(
+    () => (report ? report.candidates.filter((c) => Boolean(c.archived)).length : 0),
+    [report]
+  );
+
   const filteredCandidates = useMemo(() => {
     if (!report) return [];
-    let list = report.candidates;
+    let list = report.candidates.filter((c) => !c.archived);
     if (hideExisting) {
       list = list.filter((c) => !c.exists_locally || Boolean(c.has_updates));
     }
@@ -132,6 +137,11 @@ export const AntigravityRecoveryModal: React.FC<AntigravityRecoveryModalProps> =
     >
       <div className="flex flex-col gap-4 text-xs">
         {/* Filters and Toolbar */}
+        {archivedCount > 0 && (
+          <div className="px-3 py-2 rounded-xl border border-amber-500/25 bg-amber-500/8 text-[11px] text-amber-800 dark:text-amber-200">
+            已自动过滤 <strong>{archivedCount}</strong> 条在 Antigravity 中已归档的会话（它们已同步至专属归档文件夹，不显示在软件列表中）。
+          </div>
+        )}
         <div className="flex items-center justify-between gap-3 bg-black/[0.02] dark:bg-white/[0.03] p-2.5 rounded-2xl border border-black/[0.06] dark:border-white/[0.08]">
           <div className="relative flex-1">
             <Search className="absolute left-3 top-2.5 text-[#86868b]" size={13} />

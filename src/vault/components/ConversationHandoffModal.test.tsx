@@ -426,3 +426,85 @@ test('ConversationHandoffModal guides Antigravity desktop handoff and can switch
     );
   });
 });
+
+test('ConversationHandoffModal keeps running Codex Desktop un-restarted by default, warns on check, and shows terminal fallback cleanly', async () => {
+  const user = userEvent.setup();
+  const onToast = vi.fn();
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  Object.defineProperty(navigator, 'clipboard', {
+    configurable: true,
+    value: { writeText },
+  });
+  mockApi.listQuickLaunchTools.mockResolvedValue([
+    ...BASE_TOOLS,
+    {
+      id: 'codex_app',
+      name: 'Codex',
+      category: 'ai_app',
+      available: true,
+      running: true,
+      detected_path: 'shell:AppsFolder\\OpenAI.Codex_2p2nqsd0c76g0!App',
+      custom_path: null,
+      supports_folder: true,
+    },
+  ]);
+  mockApi.handoffConversation.mockResolvedValueOnce({
+    mode: 'native',
+    targetClient: 'codex',
+    targetSessionId: '2be515e3-cdb6-45aa-9a9f-ee5d0164b8a2',
+    handoffFilePath: null,
+    workingDir: 'D:\\repos\\ParticleTwin',
+    workspaceCreated: false,
+    workspaceProjectId: 'proj-pt',
+    deepLinkUri: 'codex://threads/2be515e3-cdb6-45aa-9a9f-ee5d0164b8a2',
+    sessionTitle: '[续聊] ParticleTwin',
+    cliCommand: 'codex resume 2be515e3-cdb6-45aa-9a9f-ee5d0164b8a2',
+    clipboardPrompt: '',
+    syncedNewMessages: 0,
+    totalMessages: 8,
+    launched: true,
+    sessionReused: true,
+    warnings: [],
+  });
+
+  render(
+    <I18nProvider>
+      <ConversationHandoffModal
+        isOpen
+        conversation={{
+          id: 'conv-ag-pt',
+          title: 'ParticleTwin',
+          source_kind: 'antigravity',
+          project_path: 'D:\\repos\\ParticleTwin',
+          message_count: 8,
+        }}
+        onClose={vi.fn()}
+        onCompleted={vi.fn()}
+        onToast={onToast}
+      />
+    </I18nProvider>,
+  );
+
+  await screen.findByRole('heading', { name: '跨工具会话接力' });
+  await user.click(await screen.findByRole('button', { name: /Codex\s*运行中/ }));
+
+  // Must NOT auto-check restartDesktop while Codex Desktop is running
+  const restart = screen.getByRole('checkbox', { name: /先关闭再重启/ }) as HTMLInputElement;
+  expect(restart.checked).toBe(false);
+
+  // Checking it shows an explicit running-task warning; then uncheck again
+  await user.click(restart);
+  expect(screen.getByText(/勾选此项会强制重启它并中断正在执行的任务/)).toBeTruthy();
+  await user.click(restart);
+
+  await user.click(screen.getByRole('button', { name: '接力并启动' }));
+
+  // Must NOT copy `codex resume` into clipboard for Desktop native handoff
+  expect(writeText).not.toHaveBeenCalled();
+  expect(await screen.findByText('已更新原接力会话（不重复创建）')).toBeTruthy();
+  expect(screen.getByText(/请勿粘贴到桌面端聊天输入框/)).toBeTruthy();
+
+  // Explicit terminal fallback button copies the CLI command
+  await user.click(screen.getByRole('button', { name: '复制终端命令' }));
+  expect(writeText).toHaveBeenCalledWith('codex resume 2be515e3-cdb6-45aa-9a9f-ee5d0164b8a2');
+});

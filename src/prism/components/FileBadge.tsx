@@ -141,6 +141,77 @@ export const FileBadge: React.FC<FileBadgeProps> = ({ kind, language, name }) =>
     );
   }
 
+  if (kind === 'video') {
+    const label = formatShortExtLabel(ext || lang || 'VID');
+    return (
+      <span className="shrink-0 px-1 rounded text-[9.5px] font-extrabold bg-pink-500/15 text-pink-700 dark:text-pink-300 border border-pink-500/30 leading-tight">
+        {label}
+      </span>
+    );
+  }
+
+  if (kind === 'model3d') {
+    const label = formatShortExtLabel(ext || lang || '3D');
+    return (
+      <span className="shrink-0 px-1 rounded text-[9.5px] font-extrabold bg-violet-500/15 text-violet-700 dark:text-violet-300 border border-violet-500/30 leading-tight">
+        {label}
+      </span>
+    );
+  }
+
+  if (kind === 'office') {
+    const officeExt = ext || lang;
+    if (
+      [
+        'ppt',
+        'pptx',
+        'pptm',
+        'pps',
+        'ppsx',
+        'ppsm',
+        'pot',
+        'potx',
+        'potm',
+        'odp',
+        'dps',
+      ].includes(officeExt)
+    ) {
+      const label =
+        officeExt === 'odp' ? 'ODP' : officeExt === 'dps' ? 'DPS' : 'PPT';
+      return (
+        <span className="shrink-0 px-1 rounded text-[9.5px] font-extrabold bg-orange-500/15 text-orange-700 dark:text-orange-300 border border-orange-500/30 leading-tight">
+          {label}
+        </span>
+      );
+    }
+    if (
+      ['xls', 'xlsx', 'xlsm', 'xlsb', 'xlt', 'xltx', 'ods', 'et'].includes(
+        officeExt
+      )
+    ) {
+      const label =
+        officeExt === 'ods' ? 'ODS' : officeExt === 'et' ? 'ET' : 'XLS';
+      return (
+        <span className="shrink-0 px-1 rounded text-[9.5px] font-extrabold bg-green-500/15 text-green-700 dark:text-green-300 border border-green-500/30 leading-tight">
+          {label}
+        </span>
+      );
+    }
+    const docLabel =
+      officeExt === 'rtf'
+        ? 'RTF'
+        : officeExt === 'odt'
+          ? 'ODT'
+          : officeExt === 'wps'
+            ? 'WPS'
+            : 'DOC';
+    return (
+      <span className="shrink-0 px-1 rounded text-[9.5px] font-extrabold bg-blue-500/15 text-blue-700 dark:text-blue-300 border border-blue-500/30 leading-tight">
+        {docLabel}
+      </span>
+    );
+  }
+
   if (kind === 'file') {
     const fileExt = ext || (lang && lang !== 'file' ? lang : '');
     if (fileExt && CAD_3D_EXTS.has(fileExt)) {

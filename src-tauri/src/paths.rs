@@ -10,6 +10,7 @@ pub struct AppPaths {
     pub backups: PathBuf,
     pub logs: PathBuf,
     pub import_reports: PathBuf,
+    pub archived_conversations: PathBuf,
 }
 
 impl AppPaths {
@@ -42,6 +43,7 @@ impl AppPaths {
             backups: root.join("backups"),
             logs: root.join("logs"),
             import_reports: root.join("imports").join("reports"),
+            archived_conversations: root.join("archived-conversations"),
             root,
         };
 
@@ -51,6 +53,7 @@ impl AppPaths {
             &paths.backups,
             &paths.logs,
             &paths.import_reports,
+            &paths.archived_conversations,
         ] {
             fs::create_dir_all(dir)?;
         }
