@@ -14,6 +14,7 @@ export type ShortcutActionId =
   | 'command-palette'
   | 'fulltext-search'
   | 'toggle-ai-sidebar'
+  | 'toggle-agent-panel'
   | 'toggle-sidebar'
   | 'toggle-split'
   | 'toggle-outline'
@@ -111,6 +112,14 @@ export const SHORTCUT_ACTIONS: ShortcutActionDef[] = [
     label: '侧栏查看关联 AI 会话',
     description: '在工作台侧栏直接浏览当前项目关联的 AI 历史对话',
     defaultShortcut: 'Ctrl+Shift+A',
+    scope: 'workbench',
+  },
+  {
+    id: 'toggle-agent-panel',
+    category: 'workbench',
+    label: '打开 / 收起右侧 AI Agent 对话面板',
+    description: '像 VS Code 插件一样在右侧直接与本地 Antigravity / Codex / Claude 实时对话并双向同步',
+    defaultShortcut: 'Ctrl+I',
     scope: 'workbench',
   },
   {

@@ -1124,3 +1124,175 @@ body,
     radial-gradient(960px 520px at 8% -6%, rgba(180, 83, 9, 0.06), transparent 62%),
     radial-gradient(840px 480px at 94% 2%, rgba(217, 119, 6, 0.05), transparent 60%);
 }
+
+/* ==================== Docked AI Agent Chat Prose ==================== */
+.dp-agent-prose {
+  font-size: 13px;
+  line-height: 1.68;
+  color: var(--dp-prose-body);
+}
+
+.dp-agent-prose > :first-child {
+  margin-top: 0 !important;
+}
+
+.dp-agent-prose > :last-child {
+  margin-bottom: 0 !important;
+}
+
+.dp-agent-prose .dp-h1 {
+  font-size: 1.22em;
+  margin: 0.9em 0 0.45em;
+  padding-bottom: 0.25em;
+  border-bottom-width: 1px;
+}
+
+.dp-agent-prose .dp-h2 {
+  font-size: 1.12em;
+  margin: 0.85em 0 0.4em;
+  padding-bottom: 0.2em;
+}
+
+.dp-agent-prose .dp-h3,
+.dp-agent-prose .dp-h4 {
+  font-size: 1.03em;
+  margin: 0.75em 0 0.3em;
+}
+
+.dp-agent-prose p {
+  margin: 0.52em 0;
+}
+
+.dp-agent-prose ul,
+.dp-agent-prose ol {
+  margin: 0.48em 0;
+  padding-left: 1.4em;
+}
+
+.dp-agent-prose li {
+  margin: 0.22em 0;
+}
+
+.dp-agent-prose hr {
+  margin: 1em 0;
+}
+
+.dp-agent-prose :not(pre) > code {
+  padding: 0.12em 0.38em;
+  border-radius: 5px;
+  font-size: 0.86em;
+  word-break: break-word;
+}
+
+.dp-agent-prose .dp-link-local {
+  display: inline;
+  padding: 0.08em 0.4em;
+  border-radius: 5px;
+  background: var(--dp-accent-soft);
+  color: var(--dp-accent);
+  text-decoration: none;
+  font-weight: 500;
+  word-break: break-all;
+  transition: filter 0.14s ease;
+}
+
+.dp-agent-prose .dp-link-local:hover {
+  filter: brightness(0.95);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.dp-agent-prose .dp-blockquote {
+  margin: 0.7em 0;
+  padding: 0.45em 0.85em;
+  border-left-width: 3px;
+  border-radius: 0 8px 8px 0;
+}
+
+.dp-agent-prose .dp-alert {
+  margin: 0.75em 0;
+  padding: 0.65em 0.85em;
+  border-radius: 9px;
+  border-left-width: 3px;
+}
+
+.dp-agent-prose .dp-code-card {
+  margin: 0.75em 0;
+  border-radius: 10px;
+}
+
+.dp-agent-prose .dp-code-header {
+  padding: 5px 10px;
+  font-size: 11px;
+}
+
+.dp-agent-prose .dp-code-card pre {
+  padding: 10px 12px;
+  font-size: 11.5px;
+  line-height: 1.55;
+}
+
+.dp-agent-prose .dp-run-btn {
+  display: none;
+}
+
+.dp-agent-prose .dp-copy-btn {
+  padding: 1px 8px;
+  font-size: 11px;
+}
+
+.dp-agent-prose table {
+  display: block;
+  width: 100%;
+  overflow-x: auto;
+  margin: 0.75em 0;
+  font-size: 12px;
+  border-radius: 8px;
+}
+
+.dp-agent-prose th,
+.dp-agent-prose td {
+  padding: 6px 9px;
+  white-space: nowrap;
+}
+
+.dp-agent-prose .dp-figure {
+  margin: 0.8em 0;
+  padding: 6px;
+  border-radius: 10px;
+  border: 1px solid var(--dp-border);
+  background: var(--dp-sidebar);
+  text-align: center;
+}
+
+.dp-agent-prose .dp-figure img {
+  max-width: 100%;
+  max-height: 290px;
+  width: auto;
+  height: auto;
+  object-fit: contain;
+  border-radius: 7px;
+  border: none;
+  background: #ffffff;
+}
+
+.dp-agent-prose .dp-figure img.dp-img-broken {
+  display: none;
+}
+
+.dp-agent-prose .dp-figure figcaption {
+  margin-top: 5px;
+  font-size: 11px;
+  color: var(--dp-text-muted);
+}
+
+.dp-agent-prose .dp-math-block {
+  margin: 0.7em 0;
+  padding: 0.35em 0.5em;
+}
+
+.dp-agent-prose .dp-mermaid-wrapper {
+  margin: 0.75em 0;
+  padding: 10px;
+  border-radius: 10px;
+}

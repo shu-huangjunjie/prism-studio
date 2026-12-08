@@ -388,3 +388,146 @@ export interface GitDiffPayload {
   diff: string;
   isUntracked: boolean;
 }
+
+// ---------------------------------------------------------------------------
+// Native Local AI Agent Dock (Bidirectional Sync with Antigravity / Codex / Claude)
+// ---------------------------------------------------------------------------
+
+export type AgentProvider = 'antigravity' | 'codex' | 'claude';
+
+export type AgentPermissionMode = 'auto' | 'accept_edits' | 'ask' | 'plan';
+
+export interface AgentProviderInfo {
+  provider: AgentProvider;
+  label: string;
+  available: boolean;
+  executablePath?: string | null;
+  desktopRunning: boolean;
+  syncNote: string;
+}
+
+export interface AgentModelOption {
+  id: string;
+  name: string;
+  description?: string | null;
+}
+
+export interface AgentSessionSummary {
+  provider: AgentProvider;
+  id: string;
+  title: string;
+  cwd?: string | null;
+  model?: string | null;
+  updatedAt?: string | null;
+  filePath?: string | null;
+}
+
+export interface AgentToolCall {
+  id: string;
+  name: string;
+  kind: 'command' | 'edit' | 'read' | 'tool' | string;
+  status: 'running' | 'completed' | 'failed' | string;
+  summary: string;
+  output?: string | null;
+}
+
+export interface AgentMessage {
+  id: string;
+  role: 'user' | 'assistant' | 'system' | string;
+  content: string;
+  thinking?: string | null;
+  toolCalls: AgentToolCall[];
+  timestamp?: string | null;
+}
+
+export interface AgentSessionLoaded {
+  provider: AgentProvider;
+  sessionId: string;
+  title: string;
+  cwd?: string | null;
+  models: AgentModelOption[];
+  currentModel?: string | null;
+  messages: AgentMessage[];
+  filePath?: string | null;
+}
+
+export interface AgentApprovalRequest {
+  requestId: string;
+  provider: AgentProvider;
+  sessionId: string;
+  title: string;
+  detail: string;
+  kind: string;
+}
+
+export type AgentStreamEvent =
+  | {
+      kind: 'turn_started';
+      provider: AgentProvider;
+      sessionId: string;
+      turnId?: string | null;
+    }
+  | {
+      kind: 'text_delta';
+      provider: AgentProvider;
+      sessionId: string;
+      delta: string;
+    }
+  | {
+      kind: 'thought_delta';
+      provider: AgentProvider;
+      sessionId: string;
+      delta: string;
+    }
+  | {
+      kind: 'tool_start';
+      provider: AgentProvider;
+      sessionId: string;
+      tool: AgentToolCall;
+    }
+  | {
+      kind: 'tool_update';
+      provider: AgentProvider;
+      sessionId: string;
+      toolId: string;
+      status: string;
+      summary?: string | null;
+      outputDelta?: string | null;
+      output?: string | null;
+    }
+  | {
+      kind: 'turn_completed';
+      provider: AgentProvider;
+      sessionId: string;
+      status: string;
+      error?: string | null;
+    }
+  | {
+      kind: 'session_updated';
+      provider: AgentProvider;
+      sessionId: string;
+      title?: string | null;
+      usageUsed?: number | null;
+      usageSize?: number | null;
+    }
+  | {
+      kind: 'session_synced';
+      provider: AgentProvider;
+      sessionId: string;
+      messages: AgentMessage[];
+      source: string;
+    }
+  | {
+      kind: 'sessions_changed';
+      provider: AgentProvider;
+    }
+  | {
+      kind: 'approval_required';
+      approval: AgentApprovalRequest;
+    }
+  | {
+      kind: 'error';
+      provider: AgentProvider;
+      sessionId?: string | null;
+      message: string;
+    };

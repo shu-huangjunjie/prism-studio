@@ -1,3 +1,5 @@
+pub mod agent_bridge;
+pub mod agent_commands;
 pub mod asset_server;
 pub mod autostart;
 pub mod bridge;

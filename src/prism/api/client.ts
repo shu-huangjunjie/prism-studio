@@ -1,5 +1,13 @@
 import { invoke } from '@tauri-apps/api/core';
+import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import type {
+  AgentModelOption,
+  AgentPermissionMode,
+  AgentProvider,
+  AgentProviderInfo,
+  AgentSessionLoaded,
+  AgentSessionSummary,
+  AgentStreamEvent,
   AiSessionMarkdownPayload,
   AiSessionsQueryResult,
   BootstrapPayload,
@@ -541,5 +549,160 @@ export async function readFileTextPreview(
   return invoke<FileTextPreviewPayload>('read_file_text_preview', {
     filePath,
     maxBytes: maxBytes ?? null,
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Native Local AI Agent Dock APIs (Antigravity ACP / Codex App-Server / Claude Code)
+// ---------------------------------------------------------------------------
+
+export async function agentListProviders(): Promise<AgentProviderInfo[]> {
+  if (!isTauriRuntime()) {
+    return [
+      {
+        provider: 'antigravity',
+        label: 'Antigravity',
+        available: false,
+        executablePath: null,
+        desktopRunning: false,
+        syncNote: '仅桌面端支持连接本地 Antigravity 客户端',
+      },
+      {
+        provider: 'codex',
+        label: 'Codex',
+        available: false,
+        executablePath: null,
+        desktopRunning: false,
+        syncNote: '仅桌面端支持连接本地 Codex 客户端',
+      },
+      {
+        provider: 'claude',
+        label: 'Claude Code',
+        available: false,
+        executablePath: null,
+        desktopRunning: false,
+        syncNote: '仅桌面端支持连接本地 Claude Code',
+      },
+    ];
+  }
+  return invoke<AgentProviderInfo[]>('agent_list_providers');
+}
+
+export async function agentListSessions(
+  provider: AgentProvider,
+  limit = 40
+): Promise<AgentSessionSummary[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<AgentSessionSummary[]>('agent_list_sessions', {
+    provider,
+    limit,
+  });
+}
+
+export async function agentListModels(
+  provider: AgentProvider
+): Promise<AgentModelOption[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<AgentModelOption[]>('agent_list_models', { provider });
+}
+
+export async function agentCreateSession(params: {
+  provider: AgentProvider;
+  cwd?: string | null;
+  model?: string | null;
+  permissionMode?: AgentPermissionMode;
+}): Promise<AgentSessionLoaded> {
+  if (!isTauriRuntime()) {
+    throw new Error('仅桌面端支持启动本地 Agent 对话');
+  }
+  return invoke<AgentSessionLoaded>('agent_create_session', {
+    provider: params.provider,
+    cwd: params.cwd ?? null,
+    model: params.model ?? null,
+    permissionMode: params.permissionMode ?? 'auto',
+  });
+}
+
+export async function agentLoadSession(params: {
+  provider: AgentProvider;
+  sessionId: string;
+  cwd?: string | null;
+  permissionMode?: AgentPermissionMode;
+}): Promise<AgentSessionLoaded> {
+  if (!isTauriRuntime()) {
+    throw new Error('仅桌面端支持加载本地 Agent 会话');
+  }
+  return invoke<AgentSessionLoaded>('agent_load_session', {
+    provider: params.provider,
+    sessionId: params.sessionId,
+    cwd: params.cwd ?? null,
+    permissionMode: params.permissionMode ?? 'auto',
+  });
+}
+
+export async function agentSendPrompt(params: {
+  provider: AgentProvider;
+  sessionId: string;
+  prompt: string;
+  cwd?: string | null;
+  model?: string | null;
+  permissionMode?: AgentPermissionMode;
+  isNewClaudeSession?: boolean;
+}): Promise<void> {
+  if (!isTauriRuntime()) {
+    throw new Error('仅桌面端支持发送本地 Agent 消息');
+  }
+  return invoke<void>('agent_send_prompt', {
+    provider: params.provider,
+    sessionId: params.sessionId,
+    prompt: params.prompt,
+    cwd: params.cwd ?? null,
+    model: params.model ?? null,
+    permissionMode: params.permissionMode ?? 'auto',
+    isNewClaudeSession: params.isNewClaudeSession ?? false,
+  });
+}
+
+export async function agentCancelTurn(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  return invoke<void>('agent_cancel_turn');
+}
+
+export async function agentRespondApproval(
+  requestId: string,
+  approved: boolean
+): Promise<void> {
+  if (!isTauriRuntime()) return;
+  return invoke<void>('agent_respond_approval', { requestId, approved });
+}
+
+export async function agentStopWatch(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  return invoke<void>('agent_stop_watch');
+}
+
+export async function agentOpenInExternalClient(params: {
+  provider: AgentProvider;
+  sessionId?: string | null;
+  cwd?: string | null;
+}): Promise<void> {
+  if (!isTauriRuntime()) return;
+  return invoke<void>('agent_open_in_external_client', {
+    provider: params.provider,
+    sessionId: params.sessionId ?? null,
+    cwd: params.cwd ?? null,
+  });
+}
+
+export async function onAgentStreamEvent(
+  handler: (event: AgentStreamEvent) => void
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  return listen<AgentStreamEvent>('prism://agent-event', (e) => {
+    if (e.payload) {
+      handler(e.payload);
+    }
   });
 }

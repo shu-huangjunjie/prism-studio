@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  Bot,
   ChevronDown,
   Code2,
   Columns2,
@@ -54,6 +55,10 @@ interface TopBarProps {
   onToggleSplit: () => void;
   tocOpen: boolean;
   onToggleToc: () => void;
+  agentPanelOpen?: boolean;
+  onToggleAgentPanel?: () => void;
+  isAgentStreaming?: boolean;
+  agentShortcut?: string;
   theme: ThemeMode;
   onChangeTheme: (theme: ThemeMode) => void;
   fontSize: number;
@@ -98,6 +103,10 @@ export const TopBar: React.FC<TopBarProps> = ({
   onToggleSplit,
   tocOpen,
   onToggleToc,
+  agentPanelOpen = false,
+  onToggleAgentPanel,
+  isAgentStreaming = false,
+  agentShortcut = 'Ctrl+I',
   theme,
   onChangeTheme,
   fontSize,
@@ -874,6 +883,39 @@ export const TopBar: React.FC<TopBarProps> = ({
           <ListTree className="w-3.5 h-3.5" />
           <span className="hidden 2xl:inline">大纲</span>
         </button>
+
+        {onToggleAgentPanel && (
+          <button
+            type="button"
+            data-toggle-agent-panel="true"
+            onClick={onToggleAgentPanel}
+            title={
+              agentPanelOpen
+                ? `收起右侧 AI Agent 对话面板 (${agentShortcut || 'Ctrl+I'})`
+                : `打开右侧 AI Agent 对话面板：直连本地 Antigravity / Codex / Claude 双向同步 (${agentShortcut || 'Ctrl+I'})`
+            }
+            aria-label="切换 AI Agent 面板"
+            className="relative flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-semibold border transition shadow-sm"
+            style={{
+              borderColor: agentPanelOpen ? 'var(--dp-accent)' : 'var(--dp-border-strong)',
+              backgroundColor: agentPanelOpen ? 'var(--dp-accent)' : 'var(--dp-accent-soft)',
+              color: agentPanelOpen ? '#ffffff' : 'var(--dp-accent)',
+            }}
+          >
+            {isAgentStreaming ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+            ) : (
+              <Bot className="w-3.5 h-3.5 shrink-0" />
+            )}
+            <span className="hidden md:inline">AI Agent</span>
+            {isAgentStreaming && (
+              <span
+                aria-hidden="true"
+                className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse shrink-0"
+              />
+            )}
+          </button>
+        )}
       </div>
 
       {/* Workspace Pill Right-Click Context Menu */}

@@ -25,6 +25,7 @@ import {
   watchWorkspaceRoots,
 } from '@/api/client';
 import { inProcessBridge } from '@app/bridge/inProcessBridge';
+import { AgentDockPanel } from '@/components/AgentDockPanel';
 import type { CodeJumpTarget } from '@/components/CodeEditorPane';
 import {
   ConsoleDrawer,
@@ -208,6 +209,51 @@ export const PrismWorkbench: React.FC<PrismWorkbenchProps> = ({
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [sidebarMode, setSidebarMode] = useState<SidebarTabMode>('explorer');
   const [tocOpen, setTocOpen] = useState(true);
+  const [agentPanelOpen, setAgentPanelOpen] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('prism_agent_panel_open_v1') === '1';
+    } catch {
+      return false;
+    }
+  });
+  const [agentPanelWidth, setAgentPanelWidth] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem('prism_agent_panel_width_v1'));
+      if (Number.isFinite(saved) && saved >= 360 && saved <= 780) {
+        return saved;
+      }
+    } catch {
+      // ignore
+    }
+    return 460;
+  });
+  const [isAgentStreaming, setIsAgentStreaming] = useState<boolean>(false);
+
+  const toggleAgentPanel = useCallback(() => {
+    setAgentPanelOpen((prev) => {
+      const next = !prev;
+      if (next && window.innerWidth < 1760) {
+        setTocOpen(false);
+      }
+      return next;
+    });
+  }, []);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('prism_agent_panel_open_v1', agentPanelOpen ? '1' : '0');
+    } catch {
+      // ignore
+    }
+  }, [agentPanelOpen]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('prism_agent_panel_width_v1', String(agentPanelWidth));
+    } catch {
+      // ignore
+    }
+  }, [agentPanelWidth]);
 
   // Multi-Workspace + Multi-Root Sessions
   const [workspaces, setWorkspaces] = useState<WorkspaceSession[]>(() => [
@@ -2089,6 +2135,9 @@ export const PrismWorkbench: React.FC<PrismWorkbenchProps> = ({
         e.preventDefault();
         setSidebarOpen(true);
         setSidebarMode('ai-sessions');
+      } else if (matchesShortcut(e, keybindings['toggle-agent-panel'])) {
+        e.preventDefault();
+        toggleAgentPanel();
       } else if (matchesShortcut(e, keybindings['toggle-sidebar'])) {
         e.preventDefault();
         setSidebarOpen((v) => !v);
@@ -2377,6 +2426,15 @@ export const PrismWorkbench: React.FC<PrismWorkbenchProps> = ({
         action: () => setTocOpen((v) => !v),
       },
       {
+        id: 'toggle-agent-panel',
+        category: 'AI Agent',
+        label: agentPanelOpen
+          ? '收起右侧 AI Agent 对话面板'
+          : '打开右侧 AI Agent 对话面板（Antigravity / Codex / Claude 双向同步）',
+        shortcut: sc('toggle-agent-panel'),
+        action: toggleAgentPanel,
+      },
+      {
         id: 'theme-light',
         category: '主题',
         label: '切换为「晴空纸白」亮色主题',
@@ -2449,6 +2507,7 @@ export const PrismWorkbench: React.FC<PrismWorkbenchProps> = ({
     activeWorkspace.id,
     activeWorkspace.rootPaths,
     activeWorkspace.splitMode,
+    agentPanelOpen,
     consoleOpen,
     createBlankWorkspace,
     handleNewScratchpad,
@@ -2869,6 +2928,14 @@ export const PrismWorkbench: React.FC<PrismWorkbenchProps> = ({
         }}
         tocOpen={tocOpen}
         onToggleToc={() => setTocOpen((v) => !v)}
+        agentPanelOpen={agentPanelOpen}
+        onToggleAgentPanel={toggleAgentPanel}
+        isAgentStreaming={isAgentStreaming}
+        agentShortcut={
+          keybindings['toggle-agent-panel']
+            ? formatShortcutLabel(keybindings['toggle-agent-panel'])
+            : 'Ctrl+I'
+        }
         theme={prefs.theme}
         onChangeTheme={(nextTheme: ThemeMode) => {
           onChangeTheme(nextTheme);
@@ -3134,6 +3201,31 @@ export const PrismWorkbench: React.FC<PrismWorkbenchProps> = ({
             onClose={() => setTocOpen(false)}
           />
         )}
+
+        <AgentDockPanel
+          open={agentPanelOpen}
+          width={agentPanelWidth}
+          onResizeWidth={setAgentPanelWidth}
+          onClose={() => setAgentPanelOpen(false)}
+          workspaceDir={effectiveWorkingDir}
+          activeFilePath={
+            activeFocusedTab && !activeFocusedTab.isScratchpad
+              ? activeFocusedTab.path
+              : null
+          }
+          activeFileName={
+            activeFocusedTab && !activeFocusedTab.isScratchpad
+              ? activeFocusedTab.name
+              : null
+          }
+          assetBaseUrl={assetBaseUrl}
+          theme={prefs.theme}
+          onStreamingChange={setIsAgentStreaming}
+          onAgentFilesMaybeChanged={() => {
+            void refreshWorkspaceTrees(activeWorkspace.id);
+          }}
+          onOpenLocalPath={(fp) => void openArbitraryLocalPath(fp, false)}
+        />
       </div>
 
       {/* Unified Studio Bottom StatusBar */}

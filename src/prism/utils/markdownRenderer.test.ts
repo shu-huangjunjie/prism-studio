@@ -62,4 +62,34 @@ describe('markdownRenderer', () => {
     expect(res.html).toContain('data-local-hash="#L42-L50"');
     expect(res.html).toContain('data-conv-id="39eb79da-49da-4152-ab74-a5373256e6e3"');
   });
+
+  it('resolves Antigravity file:/// and leading-slash /C:/ absolute image paths cleanly', () => {
+    expect(
+      resolveRelativeSlashPath(
+        'D:/work/ParticleTwin',
+        'file:///C:/Users/demo/.gemini/antigravity/brain/abc/fig01.png'
+      )
+    ).toBe('C:/Users/demo/.gemini/antigravity/brain/abc/fig01.png');
+
+    expect(
+      resolveRelativeSlashPath(
+        'D:/work/ParticleTwin',
+        '/C:/Users/demo/.gemini/antigravity/brain/abc/fig02.png'
+      )
+    ).toBe('C:/Users/demo/.gemini/antigravity/brain/abc/fig02.png');
+
+    const md =
+      '![图 01](file:///C:/Users/demo/.gemini/antigravity/brain/abc/fig01.png)\n\n![图 02](/C:/Users/demo/.gemini/antigravity/brain/abc/fig02.png)';
+    const res = renderMarkdownToHtml(
+      md,
+      'D:/work/ParticleTwin',
+      'http://127.0.0.1:12345/fs/tok'
+    );
+    expect(res.html).toContain(
+      'http://127.0.0.1:12345/fs/tok/C:/Users/demo/.gemini/antigravity/brain/abc/fig01.png'
+    );
+    expect(res.html).toContain(
+      'http://127.0.0.1:12345/fs/tok/C:/Users/demo/.gemini/antigravity/brain/abc/fig02.png'
+    );
+  });
 });

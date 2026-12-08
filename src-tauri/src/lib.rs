@@ -24,6 +24,7 @@ use tauri::{
 
 use paths::AppPaths;
 use persistence::{Database, Repository};
+use prism::agent_bridge::AgentSessionManager;
 use prism::asset_server::AssetServer;
 use prism::bridge::{PrismBridgeAction, PrismBridgeQueue};
 use prism::global_hotkey::GlobalHotkeyManager;
@@ -42,6 +43,7 @@ pub struct PrismState {
     pub webview_slot_lock: Mutex<Option<File>>,
     pub close_to_tray: Arc<AtomicBool>,
     pub global_hotkey: Arc<GlobalHotkeyManager>,
+    pub agent_manager: Arc<AgentSessionManager>,
 }
 
 pub struct AppState {
@@ -109,6 +111,18 @@ fn initialize(initial_prism_actions: Vec<PrismBridgeAction>) -> Result<AppState,
     let global_hotkey = Arc::new(GlobalHotkeyManager::default());
     let terminal = Arc::new(InteractiveTerminalManager::default());
 
+    // Authorize local AI client media/artifact directories so screenshots & figures
+    // referenced in Antigravity / Codex / Claude conversations render cleanly in-app.
+    asset_server.authorize_dir(&vault_paths.gemini_home());
+    asset_server.authorize_dir(&vault_paths.codex_home());
+    asset_server.authorize_dir(&vault_paths.claude_home());
+
+    let agent_manager = Arc::new(AgentSessionManager::new(
+        vault_paths.codex_home(),
+        vault_paths.claude_home(),
+        vault_paths.gemini_home(),
+    ));
+
     Ok(AppState {
         paths: vault_paths,
         database,
@@ -123,6 +137,7 @@ fn initialize(initial_prism_actions: Vec<PrismBridgeAction>) -> Result<AppState,
             webview_slot_lock: Mutex::new(None),
             close_to_tray,
             global_hotkey,
+            agent_manager,
         },
     })
 }
@@ -290,6 +305,7 @@ fn setup_system_tray(app: &mut tauri::App) {
             }
             "tray-quit" => {
                 app_handle.state::<AppState>().prism.terminal.stop_all();
+                app_handle.state::<AppState>().prism.agent_manager.shutdown_all();
                 app_handle.exit(0);
             }
             _ => {}
@@ -335,6 +351,10 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(state)
         .setup(move |app| {
+            app.state::<AppState>()
+                .prism
+                .agent_manager
+                .bind_app(app.handle().clone());
             create_resilient_main_window(app)?;
             setup_system_tray(app);
 
@@ -369,6 +389,7 @@ pub fn run() {
                         let _ = window.hide();
                     } else {
                         window.state::<AppState>().prism.terminal.stop_all();
+                        window.state::<AppState>().prism.agent_manager.shutdown_all();
                     }
                 }
             }
@@ -428,6 +449,18 @@ pub fn run() {
             prism::commands::query_ai_sessions,
             prism::commands::get_ai_session_markdown,
             prism::commands::open_in_context_vault,
+
+            // ── PrismStudio Live Agent Dock commands ──────────────────
+            prism::agent_commands::agent_list_providers,
+            prism::agent_commands::agent_list_sessions,
+            prism::agent_commands::agent_list_models,
+            prism::agent_commands::agent_create_session,
+            prism::agent_commands::agent_load_session,
+            prism::agent_commands::agent_send_prompt,
+            prism::agent_commands::agent_cancel_turn,
+            prism::agent_commands::agent_respond_approval,
+            prism::agent_commands::agent_stop_watch,
+            prism::agent_commands::agent_open_in_external_client,
 
             // ── Context Vault: Conversations ──────────────────────────
             commands::list_conversations,

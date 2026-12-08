@@ -28,15 +28,22 @@ export function resolveRelativeSlashPath(baseDirSlash: string, relativeHref: str
   } catch {
     // keep raw if malformed percent sequence
   }
-  const cleanRel = decodedHref.replace(/\\/g, '/').split('#')[0].split('?')[0];
+  const cleanRel = decodedHref.replace(/\\/g, '/').split('#')[0].split('?')[0].trim();
 
+  if (/^file:\/\//i.test(cleanRel)) {
+    const withoutScheme = cleanRel.replace(/^file:\/\/+/i, '');
+    const strippedDrive = /^\/[A-Za-z]:\//.test(withoutScheme)
+      ? withoutScheme.slice(1)
+      : withoutScheme;
+    return normalizeDotSegments(strippedDrive);
+  }
+  // Leading slash before Windows drive letter (e.g. `/C:/Users/.../image.png`)
+  if (/^\/[A-Za-z]:\//.test(cleanRel)) {
+    return normalizeDotSegments(cleanRel.slice(1));
+  }
   // Already a Windows drive path (e.g. D:/foo/bar.png)
   if (/^[A-Za-z]:\//.test(cleanRel)) {
     return normalizeDotSegments(cleanRel);
-  }
-  if (cleanRel.startsWith('file:///')) {
-    const withoutScheme = cleanRel.replace(/^file:\/\/\/+/, '');
-    return normalizeDotSegments(withoutScheme);
   }
 
   const base = baseDirSlash.replace(/\\/g, '/').replace(/\/+$/, '');
