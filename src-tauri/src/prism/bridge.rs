@@ -184,8 +184,14 @@ fn send_json_line<T: Serialize>(
 
 pub fn focus_main_window(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
-        let _ = win.unminimize();
+        let was_visible = win.is_visible().unwrap_or(false);
+        if win.is_minimized().unwrap_or(false) {
+            let _ = win.unminimize();
+        }
         let _ = win.show();
+        if !was_visible && !win.is_maximized().unwrap_or(false) {
+            let _ = win.maximize();
+        }
         let _ = win.set_focus();
     }
 }

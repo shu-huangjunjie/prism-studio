@@ -83,6 +83,14 @@ export interface QuotaRefreshFailure {
   error: string;
 }
 
+export interface QuotaRefreshProgress {
+  client: AccountClient;
+  id: string;
+  done: number;
+  total: number;
+  ok: boolean;
+}
+
 export interface TokenImportResult {
   imported: number;
   failures: string[];

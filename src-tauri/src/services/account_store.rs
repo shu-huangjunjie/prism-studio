@@ -2,8 +2,10 @@
 //!
 //! Codex、Claude、Antigravity 的账号分别保存在各自的文件里，切换时只改对应客户端的登录文件，互不影响。
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::SystemTime;
 
 use chrono::{Local, Utc};
@@ -247,6 +249,23 @@ pub fn save_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
     }
     let text = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
     atomic_write(path, text.as_bytes())
+}
+
+/// 按账号存储路径串行化「读取 → 更新单个账号 → 原子写回」临界区，
+/// 让并发额度刷新可以完全并行执行网络请求，同时绝不互相覆盖写盘结果。
+pub fn with_store_lock<T>(path: &Path, f: impl FnOnce() -> T) -> T {
+    static LOCKS: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
+    let key = path.to_string_lossy().replace('/', "\\").to_lowercase();
+    let mutex = {
+        let map = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+        let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .entry(key)
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    };
+    let _guard = mutex.lock().unwrap_or_else(|e| e.into_inner());
+    f()
 }
 
 /// 写入同目录的临时文件再替换目标，避免写到一半损坏。

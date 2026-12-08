@@ -29,6 +29,7 @@ vi.mock('../api/client', () => ({
     batchDeleteAccounts: vi.fn(),
     refreshAccountQuota: vi.fn(),
     refreshAllAccountQuotas: vi.fn(),
+    onAccountQuotaProgress: vi.fn(),
     upsertClaudeProvider: vi.fn(),
     upsertCodexProvider: vi.fn(),
     testProviderConnection: vi.fn(),
@@ -151,6 +152,7 @@ beforeEach(() => {
   vi.mocked(api.switchAccount).mockResolvedValue(true);
   vi.mocked(api.refreshAllAccountQuotas).mockResolvedValue([]);
   vi.mocked(api.refreshAccountQuota).mockResolvedValue(undefined);
+  vi.mocked(api.onAccountQuotaProgress).mockResolvedValue(() => {});
   vi.mocked(api.deleteAccount).mockResolvedValue(undefined);
   vi.mocked(api.updateAccountMeta).mockResolvedValue(undefined);
   vi.mocked(api.batchUpdateAccountTags).mockResolvedValue(2);
@@ -718,4 +720,44 @@ test('Antigravity renders 5h and weekly shared quota summary bars and groups Gem
   expect(within(card).getByText('Gemini 4')).toBeTruthy();
   expect(within(card).getByText('Neon (High)')).toBeTruthy();
   expect(within(card).getByText('Argon (High)')).toBeTruthy();
+});
+
+test('progressive quota refresh events update progress counter and account list before completion', async () => {
+  const user = userEvent.setup();
+  let progressCb: ((p: { client: AccountClient; id: string; done: number; total: number; ok: boolean }) => void) | null = null;
+  vi.mocked(api.onAccountQuotaProgress).mockImplementation(async (cb) => {
+    progressCb = cb;
+    return () => {
+      progressCb = null;
+    };
+  });
+  let resolveAll!: (val: []) => void;
+  vi.mocked(api.refreshAllAccountQuotas).mockImplementation(
+    () => new Promise((resolve) => {
+      resolveAll = resolve;
+    })
+  );
+
+  renderManager();
+  await screen.findByRole('listitem', { name: 'work@example.com' });
+  const initialCalls = vi.mocked(api.listAccounts).mock.calls.length;
+
+  await user.click(screen.getByRole('button', { name: /Refresh all/i }));
+  expect(screen.getByRole('button', { name: /Refreshing/i })).toBeTruthy();
+
+  await act(async () => {
+    progressCb?.({ client: 'codex', id: 'cx-a', done: 1, total: 2, ok: true });
+  });
+
+  await waitFor(() => {
+    expect(screen.getByRole('button', { name: /Refreshing.*\(1\/2\)/i })).toBeTruthy();
+    expect(vi.mocked(api.listAccounts).mock.calls.length).toBeGreaterThan(initialCalls);
+  });
+
+  await act(async () => {
+    resolveAll([]);
+  });
+  await waitFor(() => {
+    expect(screen.getByRole('button', { name: /Refresh all/i })).toBeTruthy();
+  });
 });

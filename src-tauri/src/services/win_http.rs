@@ -1,5 +1,8 @@
 //! 用 Windows 自带的 WinHTTP 发 HTTPS 请求：走系统证书和系统代理（与浏览器、Codex 一致），
 //! 不需要额外的网络库。只用于查询账号额度和刷新 token 这类小请求。
+//!
+//! 进程内复用单个线程安全的 WinHTTP Session，并开启 HTTP/2 与自动压缩解压，
+//! 避免每次请求都重复做代理自动探测与完整 TCP/TLS 握手。
 
 /// 发请求的函数签名；测试里替换成假的实现。
 pub type HttpFn<'a> = dyn Fn(&str, &str, &[(&str, &str)], Option<&[u8]>) -> Result<HttpResponse, String> + 'a;
@@ -55,15 +58,77 @@ fn split_url(url: &str) -> Result<(bool, &str, u16, String), String> {
     Ok((is_https, host, port, path))
 }
 
-/// 同步请求；支持 http / https 与自定义端口。超时 20 秒。
+/// 进程级复用的 WinHTTP 会话句柄（微软官方文档明确 WinHTTP Session 句柄线程安全）。
+#[cfg(windows)]
+struct SharedSession(*mut core::ffi::c_void);
+
+#[cfg(windows)]
+unsafe impl Send for SharedSession {}
+#[cfg(windows)]
+unsafe impl Sync for SharedSession {}
+
+#[cfg(windows)]
+fn shared_session() -> Result<*mut core::ffi::c_void, String> {
+    use std::sync::OnceLock;
+    use windows::core::{HSTRING, PCWSTR};
+    use windows::Win32::Networking::WinHttp::*;
+
+    static SESSION: OnceLock<Result<SharedSession, String>> = OnceLock::new();
+    let res = SESSION.get_or_init(|| unsafe {
+        let raw = WinHttpOpen(
+            &HSTRING::from("ContextVault"),
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            0,
+        );
+        if raw.is_null() {
+            return Err(format!(
+                "初始化网络失败：{}",
+                windows::core::Error::from_win32().message()
+            ));
+        }
+        // 更紧凑的解析与建连超时，避免单节点异常长期阻塞并发额度刷新。
+        let _ = WinHttpSetTimeouts(raw, 5_000, 8_000, 15_000, 15_000);
+        // 开启 HTTP/2 多路复用：同主机的多条额度请求可复用同一条已建立的 TLS 连接。
+        let http2: u32 = WINHTTP_PROTOCOL_FLAG_HTTP2;
+        let _ = WinHttpSetOption(
+            Some(raw),
+            WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL,
+            Some(&http2.to_ne_bytes()),
+        );
+        // 自动声明 Accept-Encoding: gzip, deflate 并透明解压，显著减小大 JSON 响应传输体积。
+        let decomp: u32 = WINHTTP_DECOMPRESSION_FLAG_GZIP | WINHTTP_DECOMPRESSION_FLAG_DEFLATE;
+        let _ = WinHttpSetOption(
+            Some(raw),
+            WINHTTP_OPTION_DECOMPRESSION,
+            Some(&decomp.to_ne_bytes()),
+        );
+        // 提高单主机并发连接上限，避免 HTTP/1.1 接口并发刷新时排队。
+        let max_conns: u32 = 16;
+        let _ = WinHttpSetOption(
+            Some(raw),
+            WINHTTP_OPTION_MAX_CONNS_PER_SERVER,
+            Some(&max_conns.to_ne_bytes()),
+        );
+        Ok(SharedSession(raw))
+    });
+    match res {
+        Ok(s) => Ok(s.0),
+        Err(e) => Err(e.clone()),
+    }
+}
+
+/// 同步请求；支持 http / https 与自定义端口，复用全局 HTTP/2 Keep-Alive 会话。
 #[cfg(windows)]
 pub fn request(method: &str, url: &str, headers: &[(&str, &str)], body: Option<&[u8]>) -> Result<HttpResponse, String> {
     use windows::core::{HSTRING, PCWSTR};
     use windows::Win32::Networking::WinHttp::*;
 
     let (is_https, host, port, path) = split_url(url)?;
+    let session = shared_session()?;
 
-    /// 关闭 WinHTTP 句柄。
+    /// 关闭 WinHTTP 连接/请求句柄（不关闭全局 Session，保留底层 Keep-Alive 连接池）。
     struct Handle(*mut core::ffi::c_void);
     impl Drop for Handle {
         fn drop(&mut self) {
@@ -83,18 +148,7 @@ pub fn request(method: &str, url: &str, headers: &[(&str, &str)], body: Option<&
     };
 
     unsafe {
-        let session = check(
-            WinHttpOpen(
-                &HSTRING::from("ContextVault"),
-                WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-                PCWSTR::null(),
-                PCWSTR::null(),
-                0,
-            ),
-            "初始化网络",
-        )?;
-        WinHttpSetTimeouts(session.0, 10_000, 10_000, 20_000, 20_000).map_err(|e| e.message())?;
-        let connect = check(WinHttpConnect(session.0, &HSTRING::from(host), port, 0), "连接服务器")?;
+        let connect = check(WinHttpConnect(session, &HSTRING::from(host), port, 0), "连接服务器")?;
         let flags = if is_https {
             WINHTTP_FLAG_SECURE
         } else {

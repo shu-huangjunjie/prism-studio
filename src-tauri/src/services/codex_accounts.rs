@@ -844,6 +844,17 @@ impl CodexAccountManager {
         self.save(&store)
     }
 
+    /// 仅读取本地账号存储返回所有可查额度的官方账号 ID（排除中转供应商）。
+    pub fn quota_account_ids(&self) -> Result<Vec<String>, String> {
+        Ok(self
+            .load()?
+            .accounts
+            .into_iter()
+            .filter(|a| a.kind != Kind::Provider)
+            .map(|a| a.id)
+            .collect())
+    }
+
     /// 查询一个账号的额度并保存结果；中转供应商直接报错，官方登录保持刷新隔离。
     pub fn refresh_quota(&self, id: &str) -> Result<(), String> {
         self.refresh_quota_with(id, &win_http::request)
@@ -885,19 +896,21 @@ impl CodexAccountManager {
             }
         };
 
-        // 网络请求期间文件可能变了，重新读取后只改这一个账号。
-        let mut store = self.load()?;
-        let Some(account) = store.accounts.iter_mut().find(|a| a.id == id) else { return Ok(()) };
-        let result = result.map(|(quota, new_auth)| {
-            if let Some(new_auth) = new_auth {
-                account.auth = new_auth;
-            }
-            quota
-        });
-        account.quota.record(&result);
-        let outcome = result.map(|_| ());
-        self.save(&store)?;
-        outcome
+        // 网络请求期间其他并发刷新可能已写盘，用按文件锁保护「读-改-写」临界区。
+        account_store::with_store_lock(&self.store_path, || {
+            let mut store = self.load()?;
+            let Some(account) = store.accounts.iter_mut().find(|a| a.id == id) else { return Ok(()) };
+            let result = result.map(|(quota, new_auth)| {
+                if let Some(new_auth) = new_auth {
+                    account.auth = new_auth;
+                }
+                quota
+            });
+            account.quota.record(&result);
+            let outcome = result.map(|_| ());
+            self.save(&store)?;
+            outcome
+        })
     }
 
     /// Codex 配置为把凭据存进系统钥匙串时，`auth.json` 不起作用，不能用文件切换。

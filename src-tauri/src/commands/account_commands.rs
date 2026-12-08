@@ -1,7 +1,7 @@
 //! 账号管理命令。每个命令都带 `client`，三个客户端（Codex、Claude、Antigravity）的账号分开保存、分开切换。
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -96,6 +96,14 @@ impl Manager {
             Manager::Codex(m) => m.refresh_quota(id),
             Manager::Claude(m) => m.refresh_quota(id),
             Manager::Antigravity(m) => m.refresh_quota(id),
+        }
+    }
+
+    fn quota_account_ids(&self) -> Result<Vec<String>, String> {
+        match self {
+            Manager::Codex(m) => m.quota_account_ids(),
+            Manager::Claude(m) => m.quota_account_ids(),
+            Manager::Antigravity(m) => m.quota_account_ids(),
         }
     }
 
@@ -267,9 +275,7 @@ fn import_tokens_for(m: &Manager, text: &str) -> Result<TokenImportResult, Strin
             (r.ids, r.failures)
         }
     };
-    for id in &ids {
-        let _ = m.refresh_quota(id);
-    }
+    refresh_ids_concurrently(m, &ids, |_, _, _, _| {});
     Ok(TokenImportResult {
         imported: ids.len(),
         failures,
@@ -388,9 +394,60 @@ pub struct QuotaRefreshFailure {
     pub error: String,
 }
 
-/// 依次刷新该客户端所有（或指定 `ids`）能查额度的账号，返回失败的账号。
+#[derive(Clone, Serialize)]
+pub struct QuotaRefreshProgress {
+    pub client: AccountClient,
+    pub id: String,
+    pub done: usize,
+    pub total: usize,
+    pub ok: bool,
+}
+
+const QUOTA_REFRESH_CONCURRENCY: usize = 6;
+
+/// 并发刷新多个账号的额度（有界工作线程池），每完成一个立即回调 `on_progress`。
+fn refresh_ids_concurrently(
+    m: &Manager,
+    target_ids: &[String],
+    on_progress: impl Fn(&str, usize, usize, bool) + Sync,
+) -> Vec<QuotaRefreshFailure> {
+    let total = target_ids.len();
+    if total == 0 {
+        return Vec::new();
+    }
+    let workers = total.min(QUOTA_REFRESH_CONCURRENCY);
+    let next_idx = AtomicUsize::new(0);
+    let done_count = AtomicUsize::new(0);
+    let failures: Mutex<Vec<QuotaRefreshFailure>> = Mutex::new(Vec::new());
+
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                if idx >= total {
+                    break;
+                }
+                let id = &target_ids[idx];
+                let res = m.refresh_quota(id);
+                let ok = res.is_ok();
+                if let Err(error) = res {
+                    if let Ok(mut guard) = failures.lock() {
+                        guard.push(QuotaRefreshFailure { id: id.clone(), error });
+                    }
+                }
+                let done = done_count.fetch_add(1, Ordering::AcqRel) + 1;
+                on_progress(id, done, total, ok);
+            });
+        }
+    });
+
+    failures.into_inner().unwrap_or_default()
+}
+
+/// 并发刷新该客户端所有（或指定 `ids`）能查额度的账号，每完成一个即通过事件推送进度，返回失败的账号。
 #[tauri::command]
 pub async fn refresh_all_account_quotas(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     client: AccountClient,
     ids: Option<Vec<String>>,
@@ -398,16 +455,22 @@ pub async fn refresh_all_account_quotas(
     let m = Manager::of(&state, client);
     run_blocking(move || {
         let target_ids: Vec<String> = m
-            .state()?
-            .accounts
+            .quota_account_ids()?
             .into_iter()
-            .filter(|a| a.has_quota && ids.as_ref().is_none_or(|filter| filter.iter().any(|x| x == &a.id)))
-            .map(|a| a.id)
+            .filter(|id| ids.as_ref().is_none_or(|filter| filter.iter().any(|x| x == id)))
             .collect();
-        Ok(target_ids
-            .into_iter()
-            .filter_map(|id| m.refresh_quota(&id).err().map(|error| QuotaRefreshFailure { id, error }))
-            .collect())
+        Ok(refresh_ids_concurrently(&m, &target_ids, |id, done, total, ok| {
+            let _ = app.emit(
+                "account-quota-progress",
+                QuotaRefreshProgress {
+                    client,
+                    id: id.to_string(),
+                    done,
+                    total,
+                    ok,
+                },
+            );
+        }))
     })
     .await
 }
@@ -585,9 +648,7 @@ pub async fn import_cockpit_tools_accounts(state: State<'_, AppState>, client: A
                 (r.ids, r.failures)
             }
         };
-        for id in &ids {
-            let _ = m.refresh_quota(id);
-        }
+        refresh_ids_concurrently(&m, &ids, |_, _, _, _| {});
         Ok(TokenImportResult {
             imported: ids.len(),
             failures,

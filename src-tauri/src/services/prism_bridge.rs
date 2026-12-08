@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Emitter};
 use uuid::Uuid;
 
 use crate::paths::AppPaths;
@@ -442,11 +442,7 @@ pub fn resolve_vault_conversation(db: &Database, id_or_source_id: &str) -> Optio
 }
 
 pub fn focus_main_window(app: &AppHandle) {
-    if let Some(win) = app.get_webview_window("main") {
-        let _ = win.unminimize();
-        let _ = win.show();
-        let _ = win.set_focus();
-    }
+    crate::prism::bridge::focus_main_window(app);
 }
 
 pub fn start_vault_bridge_server(

@@ -789,6 +789,17 @@ impl ClaudeAccountManager {
         self.save(&store)
     }
 
+    /// 仅读取本地账号存储返回所有可查额度的官方账号 ID（排除中转供应商）。
+    pub fn quota_account_ids(&self) -> Result<Vec<String>, String> {
+        Ok(self
+            .load()?
+            .accounts
+            .into_iter()
+            .filter(|a| a.kind != Kind::Provider)
+            .map(|a| a.id)
+            .collect())
+    }
+
     pub fn refresh_quota(&self, id: &str) -> Result<(), String> {
         self.refresh_quota_with(id, &win_http::request, &find_claude_client_id)
     }
@@ -827,17 +838,19 @@ impl ClaudeAccountManager {
             }
         };
 
-        let mut store = self.load()?;
-        let Some(account) = store.accounts.iter_mut().find(|a| a.id == id) else { return Ok(()) };
-        let result = result.map(|(quota, creds)| {
-            if let Some(creds) = creds {
-                account.credentials = Some(creds);
-            }
-            quota
-        });
-        account.quota.record(&result);
-        self.save(&store)?;
-        result.map(|_| ())
+        account_store::with_store_lock(&self.store_path, || {
+            let mut store = self.load()?;
+            let Some(account) = store.accounts.iter_mut().find(|a| a.id == id) else { return Ok(()) };
+            let result = result.map(|(quota, creds)| {
+                if let Some(creds) = creds {
+                    account.credentials = Some(creds);
+                }
+                quota
+            });
+            account.quota.record(&result);
+            self.save(&store)?;
+            result.map(|_| ())
+        })
     }
 }
 
@@ -968,19 +981,24 @@ fn refresh(creds: &Value, http: &HttpFn<'_>, client_id: &dyn Fn() -> Option<Stri
 
 /// 在已安装的 Claude Code（npm 全局安装的 `cli.js` 或独立安装的 `claude.exe`）中读取正式环境的 OAuth client id。
 pub fn find_claude_client_id() -> Option<String> {
-    const MARKER: &[u8] = br#"MANUAL_REDIRECT_URL:"https://platform.claude.com/oauth/code/callback",CLIENT_ID:""#;
-    let mut candidates = Vec::new();
-    if let Some(appdata) = dirs::config_dir() {
-        candidates.push(appdata.join("npm").join("node_modules").join("@anthropic-ai").join("claude-code").join("cli.js"));
-    }
-    if let Some(home) = dirs::home_dir() {
-        candidates.push(home.join(".local").join("bin").join("claude.exe"));
-    }
-    candidates.into_iter().filter_map(|p| std::fs::read(p).ok()).find_map(|bytes| {
-        let at = bytes.windows(MARKER.len()).position(|w| w == MARKER)? + MARKER.len();
-        let id = std::str::from_utf8(bytes.get(at..at + 36)?).ok()?;
-        (id.len() == 36 && id.chars().all(|c| c.is_ascii_hexdigit() || c == '-')).then(|| id.to_string())
-    })
+    static CACHED: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    CACHED
+        .get_or_init(|| {
+            const MARKER: &[u8] = br#"MANUAL_REDIRECT_URL:"https://platform.claude.com/oauth/code/callback",CLIENT_ID:""#;
+            let mut candidates = Vec::new();
+            if let Some(appdata) = dirs::config_dir() {
+                candidates.push(appdata.join("npm").join("node_modules").join("@anthropic-ai").join("claude-code").join("cli.js"));
+            }
+            if let Some(home) = dirs::home_dir() {
+                candidates.push(home.join(".local").join("bin").join("claude.exe"));
+            }
+            candidates.into_iter().filter_map(|p| std::fs::read(p).ok()).find_map(|bytes| {
+                let at = bytes.windows(MARKER.len()).position(|w| w == MARKER)? + MARKER.len();
+                let id = std::str::from_utf8(bytes.get(at..at + 36)?).ok()?;
+                (id.len() == 36 && id.chars().all(|c| c.is_ascii_hexdigit() || c == '-')).then(|| id.to_string())
+            })
+        })
+        .clone()
 }
 
 fn fetch_claude_profile(access_token: &str, http: &HttpFn<'_>) -> Result<Value, String> {

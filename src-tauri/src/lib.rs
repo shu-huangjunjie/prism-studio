@@ -99,6 +99,8 @@ fn initialize(initial_prism_actions: Vec<PrismBridgeAction>) -> Result<AppState,
                 &bg_vault_paths,
                 &bg_prism_paths,
             );
+            // 后台预热 Antigravity OAuth 参数，首次刷新额度无需等待扫描大二进制。
+            services::antigravity_accounts::warm_oauth_clients();
         });
     }
 
@@ -165,6 +167,7 @@ fn build_main_window_with_dir(
         .inner_size(1480.0, 930.0)
         .min_inner_size(1040.0, 680.0)
         .center()
+        .maximized(true)
         .resizable(true)
         .decorations(true)
         .zoom_hotkeys_enabled(false)
@@ -172,7 +175,9 @@ fn build_main_window_with_dir(
     if let Some(icon) = app.default_window_icon().cloned() {
         builder = builder.icon(icon)?;
     }
-    builder.build()
+    let win = builder.build()?;
+    let _ = win.maximize();
+    Ok(win)
 }
 
 fn create_resilient_main_window(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
@@ -235,11 +240,7 @@ fn report_startup_error(message: &str) {
 }
 
 fn show_and_focus_main_window(app: &tauri::AppHandle) {
-    if let Some(win) = app.get_webview_window("main") {
-        let _ = win.unminimize();
-        let _ = win.show();
-        let _ = win.set_focus();
-    }
+    prism::bridge::focus_main_window(app);
 }
 
 fn toggle_main_window_visibility(app: &tauri::AppHandle) {
@@ -250,9 +251,7 @@ fn toggle_main_window_visibility(app: &tauri::AppHandle) {
         if visible && !minimized && focused {
             let _ = win.hide();
         } else {
-            let _ = win.unminimize();
-            let _ = win.show();
-            let _ = win.set_focus();
+            prism::bridge::focus_main_window(app);
         }
     }
 }

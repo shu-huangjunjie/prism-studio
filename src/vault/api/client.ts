@@ -58,6 +58,7 @@ import {
   ProviderTestResult,
   QuickLaunchTool,
   QuotaRefreshFailure,
+  QuotaRefreshProgress,
   ResetResult,
   ResetScope,
   SkillClient,
@@ -523,6 +524,17 @@ export const api = {
 
   refreshAllAccountQuotas: (client: AccountClient, ids?: string[]) =>
     invokeTauri<QuotaRefreshFailure[]>('refresh_all_account_quotas', { client, ids: ids ?? null }),
+
+  /** Streams per-account completion events while `refreshAllAccountQuotas` runs concurrently. */
+  onAccountQuotaProgress: async (
+    callback: (progress: QuotaRefreshProgress) => void
+  ): Promise<() => void> => {
+    if (!isTauri) return () => {};
+    const { listen } = await import('@tauri-apps/api/event');
+    return listen<QuotaRefreshProgress>('account-quota-progress', (event) =>
+      callback(event.payload)
+    );
+  },
 
   upsertClaudeProvider: (input: ClaudeProviderInput) => invokeTauri<string>('upsert_claude_provider', { input }),
 

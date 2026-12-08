@@ -1,6 +1,6 @@
 [package]
 name = "prism-studio"
-version = "1.0.3"
+version = "1.0.4"
 description = "棱镜工坊 PrismStudio · 融合 Context Vault 的多语言代码实验、科研文档与本地 AI 会话一体化工作台"
 edition = "2021"
 

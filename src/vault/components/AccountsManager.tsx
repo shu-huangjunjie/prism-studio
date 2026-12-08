@@ -302,6 +302,7 @@ const ClientPanel: React.FC<ClientPanelProps> = ({ client, tabs, onToast }) => {
   const [state, setState] = useState<AccountsState | null>(null);
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
+  const [refreshProgress, setRefreshProgress] = useState<{ done: number; total: number } | null>(null);
   const [adding, setAdding] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
   const [relayForm, setRelayForm] = useState<AccountView | null>(null);
@@ -361,6 +362,52 @@ const ClientPanel: React.FC<ClientPanelProps> = ({ client, tabs, onToast }) => {
     }
   }, [client, fail]);
 
+  const silentRefreshInFlightRef = useRef(false);
+  const silentRefreshQueuedRef = useRef(false);
+  const refreshSilent = useCallback(async () => {
+    if (silentRefreshInFlightRef.current) {
+      silentRefreshQueuedRef.current = true;
+      return;
+    }
+    silentRefreshInFlightRef.current = true;
+    try {
+      do {
+        silentRefreshQueuedRef.current = false;
+        const next = await api.listAccounts(client);
+        setState(next);
+      } while (silentRefreshQueuedRef.current);
+    } catch {
+      // Incremental refresh failure will be superseded by the final refresh().
+    } finally {
+      silentRefreshInFlightRef.current = false;
+    }
+  }, [client]);
+
+  useEffect(() => {
+    let active = true;
+    let unlisten: (() => void) | undefined;
+    if (typeof api.onAccountQuotaProgress === 'function') {
+      void api
+        .onAccountQuotaProgress((progress) => {
+          if (!active || progress.client !== client) return;
+          setRefreshProgress({ done: progress.done, total: progress.total });
+          void refreshSilent();
+        })
+        .then((fn) => {
+          if (!active) {
+            fn();
+          } else {
+            unlisten = fn;
+          }
+        })
+        .catch(() => {});
+    }
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, [client, refreshSilent]);
+
   useEffect(() => {
     void refresh();
   }, [refresh]);
@@ -391,12 +438,16 @@ const ClientPanel: React.FC<ClientPanelProps> = ({ client, tabs, onToast }) => {
 
   const run = async (key: string, action: () => Promise<void>) => {
     setBusy(key);
+    if (key === 'all' || key === 'batch-refresh') {
+      setRefreshProgress(null);
+    }
     try {
       await action();
     } catch (err) {
       fail(err);
     } finally {
       setBusy(null);
+      setRefreshProgress(null);
       await refresh();
     }
   };
@@ -1160,7 +1211,11 @@ const ClientPanel: React.FC<ClientPanelProps> = ({ client, tabs, onToast }) => {
             })
           }
         >
-          {busy === 'all' ? a.refreshing : a.refreshAll}
+          {busy === 'all'
+            ? refreshProgress && refreshProgress.total > 0
+              ? `${a.refreshing} (${refreshProgress.done}/${refreshProgress.total})`
+              : a.refreshing
+            : a.refreshAll}
         </Button>
 
         <Button
