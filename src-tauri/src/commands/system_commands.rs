@@ -369,23 +369,7 @@ pub async fn export_json(
 
 #[tauri::command]
 pub async fn open_folder(path: String) -> Result<(), String> {
-    run_blocking(move || {
-        let target = PathBuf::from(normalize_windows_path(&path));
-        if !target.exists() {
-            return Err(format!("目标路径不存在：{}", target.display()));
-        }
-        let mut command = Command::new("explorer.exe");
-        if target.is_file() {
-            command.arg(format!("/select,{}", target.display()));
-        } else {
-            command.arg(&target);
-        }
-        command
-            .spawn()
-            .map_err(|e| format!("打开文件夹失败: {}", e))?;
-        Ok(())
-    })
-    .await
+    run_blocking(move || crate::prism::commands::reveal_path_in_explorer(&path)).await
 }
 
 #[tauri::command]

@@ -1001,33 +1001,124 @@ pub async fn save_preferences(
     run_blocking(move || paths.save_preferences(&preferences)).await
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ExplorerRevealAction {
+    /// Open parent folder and highlight/select this exact existing file.
+    SelectFile(String),
+    /// Open this existing folder directly.
+    OpenDir(String),
+}
+
+fn sanitize_explorer_path(raw: &str) -> String {
+    let trimmed = raw.trim().trim_matches('"').trim();
+    let without_uri = trimmed
+        .strip_prefix("file:///")
+        .or_else(|| trimmed.strip_prefix("file://"))
+        .unwrap_or(trimmed);
+    let mut normalized = normalize_windows_path(without_uri);
+    if let Some(unc) = normalized.strip_prefix(r"\\?\UNC\") {
+        normalized = format!(r"\\{}", unc);
+    } else if let Some(plain) = normalized.strip_prefix(r"\\?\") {
+        normalized = plain.to_string();
+    }
+    // Strip trailing backslashes except on drive root like `D:\`
+    while normalized.len() > 3 && normalized.ends_with('\\') {
+        normalized.pop();
+    }
+    normalized
+}
+
+fn resolve_explorer_action(raw: &str) -> Result<ExplorerRevealAction, String> {
+    let cleaned = sanitize_explorer_path(raw);
+    if cleaned.is_empty() {
+        return Err("目标路径为空".to_string());
+    }
+    let p = Path::new(&cleaned);
+    if p.is_file() {
+        return Ok(ExplorerRevealAction::SelectFile(cleaned));
+    }
+    if p.is_dir() {
+        return Ok(ExplorerRevealAction::OpenDir(cleaned));
+    }
+    // File/folder may have been moved or not saved yet: walk up to the closest existing parent directory
+    // instead of passing a nonexistent path to explorer.exe (which falls back to C:\Users\...\Documents).
+    let mut cursor = p.parent();
+    while let Some(parent) = cursor {
+        if parent.is_dir() {
+            return Ok(ExplorerRevealAction::OpenDir(sanitize_explorer_path(
+                &parent.to_string_lossy(),
+            )));
+        }
+        cursor = parent.parent();
+    }
+    Err(format!("目标路径不存在：{}", cleaned))
+}
+
+#[cfg(windows)]
+fn build_explorer_raw_arg(action: &ExplorerRevealAction) -> String {
+    match action {
+        ExplorerRevealAction::SelectFile(file) => format!("/select,\"{}\"", file),
+        ExplorerRevealAction::OpenDir(dir) => format!("\"{}\"", dir),
+    }
+}
+
+#[cfg(windows)]
+fn select_file_via_shell_api(file_path: &str) -> bool {
+    use windows::core::{HSTRING, PCWSTR};
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+    use windows::Win32::UI::Shell::{ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems};
+
+    unsafe {
+        let hr_com = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let need_uninit = hr_com.is_ok();
+        let wide = HSTRING::from(file_path);
+        let pidl = ILCreateFromPathW(PCWSTR(wide.as_ptr()));
+        let ok = if !pidl.is_null() {
+            let res = SHOpenFolderAndSelectItems(pidl, None, 0).is_ok();
+            ILFree(Some(pidl));
+            res
+        } else {
+            false
+        };
+        if need_uninit {
+            CoUninitialize();
+        }
+        ok
+    }
+}
+
+pub(crate) fn reveal_path_in_explorer(raw_path: &str) -> Result<(), String> {
+    let action = resolve_explorer_action(raw_path)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        if let ExplorerRevealAction::SelectFile(ref file_path) = action {
+            // Native Win32 Shell API opens the file's parent folder and selects the file reliably
+            // even with spaces, Chinese characters, commas, or brackets in the path.
+            if select_file_via_shell_api(file_path) {
+                return Ok(());
+            }
+        }
+        // IMPORTANT: Use raw_arg so Rust NEVER wraps `/select,` inside the quotes!
+        // Standard `.arg("/select,D:\\a b\\c.md")` becomes `"/select,D:\a b\c.md"`, which
+        // explorer.exe rejects and silently falls back to C:\Users\<user>\Documents.
+        let raw_arg = build_explorer_raw_arg(&action);
+        std::process::Command::new("explorer.exe")
+            .raw_arg(&raw_arg)
+            .spawn()
+            .map_err(|e| format!("无法打开资源管理器：{e}"))?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = action;
+        Ok(())
+    }
+}
+
 #[tauri::command]
 pub async fn reveal_in_explorer(path: String) -> Result<(), String> {
-    run_blocking(move || {
-        let cleaned = normalize_windows_path(&path);
-        let p = Path::new(&cleaned);
-        #[cfg(windows)]
-        {
-            if p.is_dir() {
-                std::process::Command::new("explorer.exe")
-                    .arg(&cleaned)
-                    .spawn()
-                    .map_err(|e| format!("无法打开资源管理器：{e}"))?;
-            } else {
-                std::process::Command::new("explorer.exe")
-                    .arg(format!("/select,{}", cleaned))
-                    .spawn()
-                    .map_err(|e| format!("无法定位文件：{e}"))?;
-            }
-            Ok(())
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = p;
-            Ok(())
-        }
-    })
-    .await
+    run_blocking(move || reveal_path_in_explorer(&path)).await
 }
 
 #[tauri::command]
@@ -2512,5 +2603,43 @@ mod tests {
             !empty_node.truncated,
             "empty folder at max_depth must not be falsely marked truncated"
         );
+    }
+
+    #[test]
+    fn resolves_explorer_reveal_for_spaced_paths_and_parent_fallback() {
+        let tmp_root = std::env::temp_dir().join(format!(
+            "docprism thesis proposal {}",
+            uuid::Uuid::new_v4()
+        ));
+        let sub = tmp_root.join("01_开题报告与答辩PPT");
+        std::fs::create_dir_all(&sub).expect("create spaced unicode dir");
+        let file = sub.join("2026-12-13-口播逐字稿.md");
+        std::fs::write(&file, "# demo").expect("write md");
+
+        let extended = format!(r"\\?\{}", file.display());
+        let action = resolve_explorer_action(&extended).expect("resolve existing file");
+        let expected_file = sanitize_explorer_path(&file.to_string_lossy());
+        assert_eq!(action, ExplorerRevealAction::SelectFile(expected_file.clone()));
+
+        #[cfg(windows)]
+        {
+            // Quotes must ONLY surround the path after `/select,`, NEVER wrap `/select,` itself
+            let raw = build_explorer_raw_arg(&action);
+            assert!(raw.starts_with("/select,\""));
+            assert!(raw.ends_with('"'));
+            assert!(raw.contains("docprism thesis proposal"));
+            assert!(!raw.contains(r"\\?\"));
+        }
+
+        // Deleted/missing file should cleanly fall back to its existing parent directory
+        let missing = sub.join("not_saved_yet.md");
+        let fallback = resolve_explorer_action(&missing.to_string_lossy())
+            .expect("fallback to parent dir");
+        assert_eq!(
+            fallback,
+            ExplorerRevealAction::OpenDir(sanitize_explorer_path(&sub.to_string_lossy()))
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
     }
 }

@@ -1380,7 +1380,7 @@ export const PrismWorkbench: React.FC<PrismWorkbenchProps> = ({
         targetWsId
       );
 
-      if (jumpLine && jumpLine > 0 && info.kind === 'code') {
+      if (jumpLine && jumpLine > 0 && (info.kind === 'code' || info.kind === 'markdown')) {
         jumpSeqRef.current += 1;
         setCodeJumpState({
           tabId: info.path,
@@ -2263,7 +2263,7 @@ export const PrismWorkbench: React.FC<PrismWorkbenchProps> = ({
         activeWorkspace.focusedPane,
         activeWorkspace.id
       );
-      if (hit.kind === 'code') {
+      if (hit.kind === 'code' || hit.kind === 'markdown') {
         jumpSeqRef.current += 1;
         setCodeJumpState({
           tabId: hit.path,
@@ -2841,8 +2841,18 @@ export const PrismWorkbench: React.FC<PrismWorkbenchProps> = ({
               scrollTargetHeadingId={
                 isPaneFocusedAndActive ? scrollHeadingId : null
               }
+              jumpTarget={
+                codeJumpState && codeJumpState.tabId === tab.id
+                  ? codeJumpState.target
+                  : null
+              }
               onHeadingsChange={
                 isWsActive && isPrimaryOutlineSource ? setHeadings : undefined
+              }
+              onCursorStatusChange={
+                isWsActive && isPrimaryOutlineSource
+                  ? setEditorStatus
+                  : undefined
               }
               onOpenLocalPath={(p, line) =>
                 void openArbitraryLocalPath(p, false, line)
@@ -3239,7 +3249,11 @@ export const PrismWorkbench: React.FC<PrismWorkbenchProps> = ({
         effectiveWorkingDir={effectiveWorkingDir}
         onCycleWorkspace={cycleWorkspaceSession}
         activeTab={activeFocusedTab}
-        editorStatus={activeFocusedTab?.kind === 'code' ? editorStatus : null}
+        editorStatus={
+          activeFocusedTab?.kind === 'code' || activeFocusedTab?.kind === 'markdown'
+            ? editorStatus
+            : null
+        }
         fontSize={prefs.fontSize}
         onResetZoom={resetFontSize}
         isRunning={isCodeRunning}

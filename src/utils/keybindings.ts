@@ -244,6 +244,7 @@ export const BUILTIN_FIXED_SHORTCUTS: Array<{ keys: string; label: string }> = [
   { keys: 'Alt+1 ~ Alt+9', label: '0ms 直达第 1～9 个工作空间' },
   { keys: 'Ctrl+Tab / Ctrl+Shift+Tab', label: '切换同栏下一个 / 上一个标签页' },
   { keys: 'Ctrl+S', label: '保存当前编辑的代码或 Markdown 文档' },
+  { keys: 'Ctrl+E', label: 'Markdown 切换实时分屏编辑 / 预览视图' },
   { keys: 'F5', label: '运行当前代码文件（编辑区聚焦时）' },
   { keys: 'Ctrl+滚轮', label: '上下文精细缩放（PDF / 图片 / 文档字号 / 全局界面）' },
 ];

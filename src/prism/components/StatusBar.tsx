@@ -42,7 +42,7 @@ interface StatusBarProps {
 }
 
 const KIND_LABELS: Record<string, string> = {
-  markdown: 'Markdown 讲义阅读',
+  markdown: 'Markdown 编辑与预览',
   pdf: 'PDF 文稿阅读',
   html: 'HTML 交互网页',
   code: '轻量代码编辑',
