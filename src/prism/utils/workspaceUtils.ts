@@ -417,3 +417,35 @@ export function formatPathsForClipboard(
     )
     .join('\n');
 }
+
+/**
+ * Find all sibling image nodes inside the same folder as `targetPath` across mounted workspace trees,
+ * preserving the exact display order shown in the left directory tree.
+ */
+export function findSiblingImagesInTrees(
+  roots: FileTreeNode[],
+  targetPath: string
+): FileTreeNode[] {
+  if (!targetPath || !roots || roots.length === 0) return [];
+
+  const searchFolder = (folder: FileTreeNode): FileTreeNode[] | null => {
+    if (folder.children.some((c) => pathsEqual(c.path, targetPath))) {
+      return folder.children.filter((c) => c.kind === 'image');
+    }
+    for (const child of folder.children) {
+      if (child.kind === 'folder' && isPathInsideRoot(targetPath, child.path)) {
+        const hit = searchFolder(child);
+        if (hit) return hit;
+      }
+    }
+    return null;
+  };
+
+  for (const root of roots) {
+    if (isPathInsideRoot(targetPath, root.path)) {
+      const found = searchFolder(root);
+      if (found) return found;
+    }
+  }
+  return [];
+}

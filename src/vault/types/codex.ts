@@ -101,6 +101,27 @@ export interface MachineArchiveOptions {
   clean_existing?: boolean;
 }
 
+export interface MachineArchiveConfig {
+  targetDir: string;
+  remoteUrl: string;
+  branch: string;
+  machineName: string;
+  groupByMachineDir: boolean;
+  format: 'both' | 'markdown' | 'json';
+  syncBeforeExport: boolean;
+  includeArchived: boolean;
+  updatedAt?: string | null;
+}
+
+export interface MachineArchiveConfigState {
+  config: MachineArchiveConfig;
+  configPath: string;
+  exists: boolean;
+  detectedMachineName: string;
+  exePath?: string | null;
+  knownMachines: string[];
+}
+
 export interface MachineArchiveResult {
   archive_root: string;
   repo_root?: string;

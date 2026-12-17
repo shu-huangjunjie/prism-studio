@@ -12,11 +12,25 @@ use tauri::{Emitter, WebviewWindow};
 use super::paths::normalize_windows_path;
 
 pub const WORKSPACE_FS_CHANGED_EVENT: &str = "workspace-fs-changed";
+pub const WORKSPACE_FILE_MODIFIED_EVENT: &str = "workspace-file-modified";
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkspaceFsChangedEvent {
     pub root_path: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceFileModifiedEvent {
+    pub root_path: String,
+    pub paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct WatchBatch {
+    tree_changed: bool,
+    modified_paths: Vec<String>,
 }
 
 const DEBOUNCE_WINDOW: Duration = Duration::from_millis(260);
@@ -138,13 +152,24 @@ impl WorkspaceWatcherManager {
             let emit_root = root_path.clone();
             if let Ok(watch) = start_watch_thread(
                 root_path,
-                Arc::new(move || {
-                    let _ = emit_window.emit(
-                        WORKSPACE_FS_CHANGED_EVENT,
-                        WorkspaceFsChangedEvent {
-                            root_path: emit_root.clone(),
-                        },
-                    );
+                Arc::new(move |batch: WatchBatch| {
+                    if batch.tree_changed {
+                        let _ = emit_window.emit(
+                            WORKSPACE_FS_CHANGED_EVENT,
+                            WorkspaceFsChangedEvent {
+                                root_path: emit_root.clone(),
+                            },
+                        );
+                    }
+                    if !batch.modified_paths.is_empty() || batch.tree_changed {
+                        let _ = emit_window.emit(
+                            WORKSPACE_FILE_MODIFIED_EVENT,
+                            WorkspaceFileModifiedEvent {
+                                root_path: emit_root.clone(),
+                                paths: batch.modified_paths,
+                            },
+                        );
+                    }
                 }),
             ) {
                 guard.insert(key, watch);
@@ -163,7 +188,7 @@ impl WorkspaceWatcherManager {
 
 fn start_watch_thread(
     root_path: String,
-    on_change: Arc<dyn Fn() + Send + Sync + 'static>,
+    on_change: Arc<dyn Fn(WatchBatch) + Send + Sync + 'static>,
 ) -> Result<ActiveWatch, String> {
     #[cfg(windows)]
     {
@@ -179,7 +204,11 @@ fn start_watch_thread(
 
 #[cfg(windows)]
 mod win_impl {
-    use super::{should_notify_relative_path, DEBOUNCE_WINDOW, MAX_COALESCE_WINDOW};
+    use super::{
+        normalize_windows_path, should_notify_relative_path, WatchBatch, DEBOUNCE_WINDOW,
+        MAX_COALESCE_WINDOW,
+    };
+    use std::collections::HashSet;
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt;
     use std::path::Path;
@@ -192,10 +221,12 @@ mod win_impl {
         INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
     };
     use windows::Win32::Storage::FileSystem::{
-        CreateFileW, ReadDirectoryChangesW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED,
-        FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME,
-        FILE_NOTIFY_INFORMATION, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-        OPEN_EXISTING,
+        CreateFileW, ReadDirectoryChangesW, FILE_ACTION_ADDED, FILE_ACTION_MODIFIED,
+        FILE_ACTION_REMOVED, FILE_ACTION_RENAMED_NEW_NAME, FILE_ACTION_RENAMED_OLD_NAME,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED, FILE_LIST_DIRECTORY,
+        FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE,
+        FILE_NOTIFY_CHANGE_SIZE, FILE_NOTIFY_INFORMATION, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, OPEN_EXISTING,
     };
     use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
     use windows::Win32::System::Threading::{
@@ -248,7 +279,7 @@ mod win_impl {
 
     pub fn spawn_windows_watcher(
         root_path: String,
-        on_change: Arc<dyn Fn() + Send + Sync + 'static>,
+        on_change: Arc<dyn Fn(WatchBatch) + Send + Sync + 'static>,
     ) -> Result<Arc<StopSignal>, String> {
         let signal = Arc::new(StopSignal::new()?);
         let thread_signal = Arc::clone(&signal);
@@ -263,10 +294,17 @@ mod win_impl {
         Ok(signal)
     }
 
-    fn parse_batch_has_relevant_change(buf: &[u32], bytes_transferred: u32) -> bool {
+    fn parse_batch_changes(
+        root_path: &str,
+        buf: &[u32],
+        bytes_transferred: u32,
+        tree_changed: &mut bool,
+        modified_paths: &mut HashSet<String>,
+    ) -> bool {
         // 0 bytes means the kernel notification buffer overflowed (e.g. massive move/copy);
-        // always trigger a refresh in that case.
+        // always trigger a full refresh in that case.
         if bytes_transferred == 0 {
+            *tree_changed = true;
             return true;
         }
         let total = (bytes_transferred as usize).min(buf.len() * std::mem::size_of::<u32>());
@@ -274,6 +312,8 @@ mod win_impl {
         let header_size = std::mem::size_of::<FILE_NOTIFY_INFORMATION>();
         let filename_offset = std::mem::offset_of!(FILE_NOTIFY_INFORMATION, FileName);
         let mut offset = 0usize;
+        let mut any_relevant = false;
+        let trimmed_root = root_path.trim_end_matches('\\');
 
         while offset + header_size <= total {
             let info = unsafe { &*(base.add(offset) as *const FILE_NOTIFY_INFORMATION) };
@@ -284,17 +324,44 @@ mod win_impl {
                 let name_slice = unsafe { std::slice::from_raw_parts(name_ptr, name_u16_len) };
                 let rel = String::from_utf16_lossy(name_slice);
                 if should_notify_relative_path(&rel) {
-                    return true;
+                    any_relevant = true;
+                    let action = info.Action;
+                    let is_structure_event = matches!(
+                        action,
+                        FILE_ACTION_ADDED
+                            | FILE_ACTION_REMOVED
+                            | FILE_ACTION_RENAMED_OLD_NAME
+                            | FILE_ACTION_RENAMED_NEW_NAME
+                    );
+                    if is_structure_event {
+                        *tree_changed = true;
+                    }
+                    let is_content_event = matches!(
+                        action,
+                        FILE_ACTION_MODIFIED | FILE_ACTION_ADDED | FILE_ACTION_RENAMED_NEW_NAME
+                    );
+                    if is_content_event && modified_paths.len() < 64 {
+                        let rel_clean = rel.trim_start_matches(['\\', '/']);
+                        if !rel_clean.is_empty() {
+                            let full = normalize_windows_path(&format!(
+                                r"{}\{}",
+                                trimmed_root, rel_clean
+                            ));
+                            modified_paths.insert(full);
+                        }
+                    }
                 }
             } else {
-                return true;
+                *tree_changed = true;
+                any_relevant = true;
+                break;
             }
             if info.NextEntryOffset == 0 {
                 break;
             }
             offset = offset.saturating_add(info.NextEntryOffset as usize);
         }
-        false
+        any_relevant
     }
 
     fn issue_read(
@@ -308,7 +375,10 @@ mod win_impl {
             *overlapped = OVERLAPPED::default();
             overlapped.hEvent = io_event;
 
-            let filter = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME;
+            let filter = FILE_NOTIFY_CHANGE_FILE_NAME
+                | FILE_NOTIFY_CHANGE_DIR_NAME
+                | FILE_NOTIFY_CHANGE_LAST_WRITE
+                | FILE_NOTIFY_CHANGE_SIZE;
             let res = ReadDirectoryChangesW(
                 dir_handle,
                 buf.as_mut_ptr() as *mut c_void,
@@ -336,7 +406,7 @@ mod win_impl {
     fn run_watch_loop(
         root_path: &str,
         signal: &StopSignal,
-        on_change: &Arc<dyn Fn() + Send + Sync + 'static>,
+        on_change: &Arc<dyn Fn(WatchBatch) + Send + Sync + 'static>,
     ) {
         let wide_path: Vec<u16> = Path::new(root_path)
             .as_os_str()
@@ -376,6 +446,24 @@ mod win_impl {
 
         let mut pending_first: Option<Instant> = None;
         let mut pending_last: Option<Instant> = None;
+        let mut pending_tree_changed = false;
+        let mut pending_modified: HashSet<String> = HashSet::new();
+
+        let flush_pending = |first: &mut Option<Instant>,
+                             last: &mut Option<Instant>,
+                             tree_changed: &mut bool,
+                             modified: &mut HashSet<String>| {
+            if first.is_some() {
+                *first = None;
+                *last = None;
+                let batch = WatchBatch {
+                    tree_changed: *tree_changed,
+                    modified_paths: modified.drain().collect(),
+                };
+                *tree_changed = false;
+                on_change(batch);
+            }
+        };
 
         if issue_read(dir_handle, &mut buf, &mut overlapped, io_event).is_ok() {
             io_pending = true;
@@ -403,11 +491,12 @@ mod win_impl {
             }
 
             if wait_res == WAIT_TIMEOUT {
-                if pending_first.is_some() {
-                    pending_first = None;
-                    pending_last = None;
-                    on_change();
-                }
+                flush_pending(
+                    &mut pending_first,
+                    &mut pending_last,
+                    &mut pending_tree_changed,
+                    &mut pending_modified,
+                );
                 continue;
             }
 
@@ -420,7 +509,13 @@ mod win_impl {
 
                 match ok {
                     Ok(()) => {
-                        if parse_batch_has_relevant_change(&buf, bytes_transferred) {
+                        if parse_batch_changes(
+                            root_path,
+                            &buf,
+                            bytes_transferred,
+                            &mut pending_tree_changed,
+                            &mut pending_modified,
+                        ) {
                             let now = Instant::now();
                             if pending_first.is_none() {
                                 pending_first = Some(now);
@@ -435,9 +530,12 @@ mod win_impl {
                         }
                         if let Some(first) = pending_first {
                             if first.elapsed() >= MAX_COALESCE_WINDOW {
-                                pending_first = None;
-                                pending_last = None;
-                                on_change();
+                                flush_pending(
+                                    &mut pending_first,
+                                    &mut pending_last,
+                                    &mut pending_tree_changed,
+                                    &mut pending_modified,
+                                );
                             }
                         }
                     }
@@ -447,7 +545,10 @@ mod win_impl {
                             break;
                         }
                         // Root folder may have been moved/removed; notify once and exit cleanly.
-                        on_change();
+                        on_change(WatchBatch {
+                            tree_changed: true,
+                            modified_paths: Vec::new(),
+                        });
                         break;
                     }
                 }
@@ -508,8 +609,10 @@ mod tests {
 
         let watch = start_watch_thread(
             tmp_root.to_string_lossy().to_string(),
-            Arc::new(move || {
-                hits_cb.fetch_add(1, Ordering::SeqCst);
+            Arc::new(move |batch: WatchBatch| {
+                if batch.tree_changed {
+                    hits_cb.fetch_add(1, Ordering::SeqCst);
+                }
             }),
         )
         .expect("start watcher");
@@ -543,5 +646,73 @@ mod tests {
         drop(watch);
         std::thread::sleep(Duration::from_millis(80));
         std::fs::remove_dir_all(&tmp_root).expect("cleanup temp dir after watcher stopped");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_watcher_detects_in_place_markdown_edit_without_tree_rescan() {
+        let tmp_root = std::env::temp_dir().join(format!(
+            "prism_watch_md_edit_{}",
+            uuid::Uuid::new_v4()
+        ));
+        let docs = tmp_root.join("docs");
+        std::fs::create_dir_all(&docs).expect("create docs");
+        let md_path = docs.join("notes.md");
+        std::fs::write(&md_path, "# v1\ninitial").expect("seed md");
+
+        let batches: Arc<Mutex<Vec<WatchBatch>>> = Arc::new(Mutex::new(Vec::new()));
+        let batches_cb = Arc::clone(&batches);
+
+        let watch = start_watch_thread(
+            tmp_root.to_string_lossy().to_string(),
+            Arc::new(move |batch: WatchBatch| {
+                if let Ok(mut g) = batches_cb.lock() {
+                    g.push(batch);
+                }
+            }),
+        )
+        .expect("start watcher");
+
+        std::thread::sleep(Duration::from_millis(120));
+
+        // Simulate an Agent modifying an existing .md file in-place
+        std::fs::write(&md_path, "# v2\nupdated by agent").expect("edit md in place");
+
+        let expected = normalize_windows_path(&md_path.to_string_lossy());
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut saw_modified = false;
+        let mut saw_tree_rescan = false;
+        while Instant::now() < deadline {
+            if let Ok(g) = batches.lock() {
+                for b in g.iter() {
+                    if b.tree_changed {
+                        saw_tree_rescan = true;
+                    }
+                    if b.modified_paths
+                        .iter()
+                        .any(|p| p.eq_ignore_ascii_case(&expected))
+                    {
+                        saw_modified = true;
+                    }
+                }
+            }
+            if saw_modified {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+
+        assert!(
+            saw_modified,
+            "in-place edit of an existing Markdown file must emit workspace-file-modified with its exact path"
+        );
+        assert!(
+            !saw_tree_rescan,
+            "in-place content edit should not trigger unnecessary full directory tree rescans"
+        );
+
+        drop(watch);
+        std::thread::sleep(Duration::from_millis(80));
+        std::fs::remove_dir_all(&tmp_root).expect("cleanup temp dir");
     }
 }

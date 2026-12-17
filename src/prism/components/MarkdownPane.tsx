@@ -65,7 +65,7 @@ import type {
 } from '@/types';
 import { renderMarkdownToHtml } from '@/utils/markdownRenderer';
 import { formatFileSize, slashToWindowsPath } from '@/utils/pathUtils';
-import { isPathInsideRoot } from '@/utils/workspaceUtils';
+import { isPathInsideRoot, pathsEqual } from '@/utils/workspaceUtils';
 
 const LazyMarkdownSourceEditor = React.lazy(
   () => import('@/components/MarkdownSourceEditor')
@@ -89,6 +89,7 @@ interface MarkdownPaneProps {
   fontSize: number;
   contentWidth: ContentWidth;
   isActive: boolean;
+  externalCheckTick?: number;
   scrollTargetHeadingId?: string | null;
   jumpTarget?: CodeJumpTarget | null;
   onHeadingsChange?: (headings: HeadingItem[]) => void;
@@ -123,7 +124,7 @@ const MemoizedArticleBody = React.memo<ArticleBodyProps>(
   ({ html, onBodyClick }) => (
     <article
       onClick={onBodyClick}
-      className="dp-markdown-body pb-20"
+      className="dp-markdown-body dp-scroll-beyond-end"
       dangerouslySetInnerHTML={{ __html: html }}
     />
   ),
@@ -257,6 +258,7 @@ export const MarkdownPane: React.FC<MarkdownPaneProps> = ({
   fontSize,
   contentWidth,
   isActive,
+  externalCheckTick = 0,
   scrollTargetHeadingId,
   jumpTarget,
   onHeadingsChange,
@@ -323,6 +325,9 @@ export const MarkdownPane: React.FC<MarkdownPaneProps> = ({
   const isDirty = Boolean(doc) && (isScratchpad || draftContent !== savedContent);
   const isDirtyRef = useRef<boolean>(isDirty);
   isDirtyRef.current = isDirty;
+  const savedContentRef = useRef<string>(savedContent);
+  savedContentRef.current = savedContent;
+  const diskCheckInFlightRef = useRef<boolean>(false);
 
   const showToast = useCallback((msg: string) => {
     setSaveToast(msg);
@@ -757,46 +762,105 @@ export const MarkdownPane: React.FC<MarkdownPaneProps> = ({
     return () => window.clearTimeout(timer);
   }, [autoSave, draftContent, handleSave, isDirty, isSaving, isScratchpad]);
 
-  // Watch external disk modifications (e.g. AI Agent edited this .md file)
+  // Unified, race-free check for external disk modifications (Agent edits, IDE/Typora saves, etc.)
+  const checkDiskForExternalUpdate = useCallback(async () => {
+    if (isScratchpad || diskCheckInFlightRef.current) return;
+    if (Date.now() - lastLocalSaveAtRef.current < 1400) return;
+
+    diskCheckInFlightRef.current = true;
+    try {
+      const latest = await readMarkdownDocument(filePath);
+      if (latest.content === savedContentRef.current) return;
+
+      if (!isDirtyRef.current) {
+        setDoc(latest);
+        setSavedContent(latest.content);
+        setDraftContent(latest.content);
+        setPreviewContent(latest.content);
+        setExternalChangedOnDisk(false);
+        showToast('已同步最新修改');
+      } else {
+        setExternalChangedOnDisk(true);
+      }
+    } catch {
+      // Ignore transient sharing violation while an external writer is still flushing
+    } finally {
+      diskCheckInFlightRef.current = false;
+    }
+  }, [filePath, isScratchpad, showToast]);
+
+  // Real-time OS file-content & directory listeners (kernel ReadDirectoryChangesW)
   useEffect(() => {
     if (isScratchpad || !isTauriRuntime()) return;
-    let unlisten: (() => void) | undefined;
+    let disposed = false;
+    let unlistenModified: (() => void) | undefined;
+    let unlistenTree: (() => void) | undefined;
     let checkTimer: number | null = null;
+
+    const scheduleCheck = (delayMs: number) => {
+      if (Date.now() - lastLocalSaveAtRef.current < 1400) return;
+      if (checkTimer !== null) window.clearTimeout(checkTimer);
+      checkTimer = window.setTimeout(() => {
+        checkTimer = null;
+        void checkDiskForExternalUpdate();
+      }, delayMs);
+    };
+
+    listen<{ rootPath: string; paths?: string[] }>(
+      'workspace-file-modified',
+      (ev) => {
+        const changedPaths = ev.payload?.paths ?? [];
+        const rootPath = ev.payload?.rootPath ?? '';
+        const matchedExact = changedPaths.some((p) => pathsEqual(p, filePath));
+        const matchedBroadcast =
+          changedPaths.length === 0 &&
+          Boolean(rootPath) &&
+          isPathInsideRoot(filePath, rootPath);
+        if (matchedExact || matchedBroadcast) {
+          scheduleCheck(120);
+        }
+      }
+    )
+      .then((fn) => {
+        if (disposed) fn();
+        else unlistenModified = fn;
+      })
+      .catch(() => {});
 
     listen<{ rootPath: string }>('workspace-fs-changed', (ev) => {
       const changedRoot = ev.payload?.rootPath;
-      if (!changedRoot || !isPathInsideRoot(filePath, changedRoot)) return;
-      if (Date.now() - lastLocalSaveAtRef.current < 1600) return;
-
-      if (checkTimer !== null) window.clearTimeout(checkTimer);
-      checkTimer = window.setTimeout(async () => {
-        try {
-          const latest = await readMarkdownDocument(filePath);
-          if (latest.content === savedContent) return;
-          if (!isDirtyRef.current) {
-            setDoc(latest);
-            setSavedContent(latest.content);
-            setDraftContent(latest.content);
-            setPreviewContent(latest.content);
-            showToast('已同步外部修改');
-          } else {
-            setExternalChangedOnDisk(true);
-          }
-        } catch {
-          // ignore transient lock while external writer finishes
-        }
-      }, 350);
+      if (changedRoot && isPathInsideRoot(filePath, changedRoot)) {
+        scheduleCheck(240);
+      }
     })
       .then((fn) => {
-        unlisten = fn;
+        if (disposed) fn();
+        else unlistenTree = fn;
       })
       .catch(() => {});
 
     return () => {
-      unlisten?.();
+      disposed = true;
+      unlistenModified?.();
+      unlistenTree?.();
       if (checkTimer !== null) window.clearTimeout(checkTimer);
     };
-  }, [filePath, isScratchpad, savedContent, showToast]);
+  }, [checkDiskForExternalUpdate, filePath, isScratchpad]);
+
+  // Immediate refresh check when Agent mutates files, window regains focus, or user switches back to this tab
+  useEffect(() => {
+    if (isScratchpad || !doc || externalCheckTick <= 0) return;
+    void checkDiskForExternalUpdate();
+  }, [checkDiskForExternalUpdate, doc, externalCheckTick, isScratchpad]);
+
+  const prevActiveRef = useRef<boolean>(isActive);
+  useEffect(() => {
+    const becameActive = isActive && !prevActiveRef.current;
+    prevActiveRef.current = isActive;
+    if (becameActive && !isScratchpad && doc) {
+      void checkDiskForExternalUpdate();
+    }
+  }, [checkDiskForExternalUpdate, doc, isActive, isScratchpad]);
 
   const handleReloadFromDisk = useCallback(() => {
     if (isScratchpad) return;

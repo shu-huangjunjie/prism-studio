@@ -432,6 +432,13 @@ body,
   font-family: 'Cascadia Code', 'JetBrains Mono', Consolas, 'Courier New',
     'Microsoft YaHei', monospace;
 }
+/* VS Code-like scrollBeyondLastLine: comfortably scroll the last line up to mid-screen without adding blank lines */
+.dp-cm-host .cm-content {
+  padding-bottom: 50vh !important;
+}
+.dp-scroll-beyond-end {
+  padding-bottom: 48vh;
+}
 .dp-cm-host .cm-gutters {
   border-right: 1px solid var(--dp-border);
   padding-right: 4px;
@@ -646,6 +653,9 @@ body,
   .dp-print-scroll {
     overflow: visible !important;
     padding: 0 !important;
+  }
+  .dp-scroll-beyond-end {
+    padding-bottom: 0 !important;
   }
 }
 

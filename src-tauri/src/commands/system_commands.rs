@@ -9,13 +9,16 @@ use crate::services::{
     clone_or_pull_archive_repo as git_clone_or_pull_archive_repo, detect_machine_name,
     inspect_archive_git_repo as git_inspect_archive_repo,
     list_archive_workspaces as data_list_archive_workspaces,
+    load_machine_archive_config as archive_load_machine_config,
     push_machine_archive_to_github as git_push_machine_archive,
     read_archive_markdown_file as data_read_archive_markdown, resolve_vault_conversation,
-    AntigravityRecoveryService, ArchiveBrowseResult, ArchivedFolderStatus, ClaudeRecoveryService,
-    ClientAutoSyncResult, CodexAutoSyncResult, CodexRecoveryService, DataService,
-    GitArchivePushOptions, GitArchivePushResult, GitArchiveSyncResult, GitRepoStatus,
-    MachineArchiveImportResult, MachineArchiveOptions, MachineArchiveResult, PrismStudioStatus,
-    QuickLaunchService, QuickLaunchTool, T3CodeRecoveryService, VSCodeLauncher, VaultFocusPayload,
+    save_machine_archive_config as archive_save_machine_config, AntigravityRecoveryService,
+    ArchiveBrowseResult, ArchivedFolderStatus, ClaudeRecoveryService, ClientAutoSyncResult,
+    CodexAutoSyncResult, CodexRecoveryService, DataService, GitArchivePushOptions,
+    GitArchivePushResult, GitArchiveSyncResult, GitRepoStatus, MachineArchiveConfig,
+    MachineArchiveConfigState, MachineArchiveImportResult, MachineArchiveOptions,
+    MachineArchiveResult, PrismStudioStatus, QuickLaunchService, QuickLaunchTool,
+    T3CodeRecoveryService, VSCodeLauncher, VaultFocusPayload,
 };
 use crate::util::normalize_windows_path;
 use crate::AppState;
@@ -75,6 +78,58 @@ pub struct AllHarnessSyncReport {
     pub synced_at: String,
 }
 
+pub fn sync_all_harnesses_blocking(
+    db: &Database,
+    vault_paths: &crate::paths::AppPaths,
+    prism_paths: &crate::prism::paths::AppPaths,
+) -> AllHarnessSyncReport {
+    let codex_home = vault_paths.codex_home();
+    let agy_home = vault_paths.antigravity_home();
+    let claude_home = vault_paths.claude_home();
+    let t3_home = vault_paths.t3_home();
+
+    let codex = CodexRecoveryService::new(db, Some(&codex_home)).auto_sync_visible();
+    let antigravity = AntigravityRecoveryService::new(db, Some(&agy_home)).auto_sync();
+    let claude = ClaudeRecoveryService::new(db, Some(&claude_home)).auto_sync();
+    let t3code = T3CodeRecoveryService::new(db, Some(&t3_home)).auto_sync();
+    let _ = sync_archived_folder_for_paths(db, vault_paths, prism_paths);
+
+    let total_scanned =
+        codex.scanned_count + antigravity.scanned_count + claude.scanned_count + t3code.scanned_count;
+    let total_new_conversations = codex.new_conversation_count
+        + antigravity.new_conversation_count
+        + claude.new_conversation_count
+        + t3code.new_conversation_count;
+    let total_synced_conversations = codex.synced_conversation_count
+        + antigravity.synced_conversation_count
+        + claude.synced_conversation_count
+        + t3code.synced_conversation_count;
+    let total_messages =
+        codex.message_count + antigravity.message_count + claude.message_count + t3code.message_count;
+    let total_title_updates = codex.title_update_count
+        + antigravity.title_update_count
+        + claude.title_update_count
+        + t3code.title_update_count;
+    let total_archive_state_changes = codex.archive_state_change_count
+        + antigravity.archive_state_change_count
+        + claude.archive_state_change_count
+        + t3code.archive_state_change_count;
+
+    AllHarnessSyncReport {
+        codex,
+        antigravity,
+        claude,
+        t3code,
+        total_scanned,
+        total_new_conversations,
+        total_synced_conversations,
+        total_messages,
+        total_title_updates,
+        total_archive_state_changes,
+        synced_at: chrono::Utc::now().to_rfc3339(),
+    }
+}
+
 #[tauri::command]
 pub async fn sync_all_harnesses(
     state: State<'_, AppState>,
@@ -82,54 +137,8 @@ pub async fn sync_all_harnesses(
     let db = state.database.clone();
     let vault_paths = state.paths.clone();
     let prism_paths = state.prism.paths.clone();
-    let codex_home = state.paths.codex_home();
-    let agy_home = state.paths.antigravity_home();
-    let claude_home = state.paths.claude_home();
-    let t3_home = state.paths.t3_home();
 
-    run_blocking(move || {
-        let codex = CodexRecoveryService::new(&db, Some(&codex_home)).auto_sync_visible();
-        let antigravity = AntigravityRecoveryService::new(&db, Some(&agy_home)).auto_sync();
-        let claude = ClaudeRecoveryService::new(&db, Some(&claude_home)).auto_sync();
-        let t3code = T3CodeRecoveryService::new(&db, Some(&t3_home)).auto_sync();
-        let _ = sync_archived_folder_for_paths(&db, &vault_paths, &prism_paths);
-
-        let total_scanned =
-            codex.scanned_count + antigravity.scanned_count + claude.scanned_count + t3code.scanned_count;
-        let total_new_conversations = codex.new_conversation_count
-            + antigravity.new_conversation_count
-            + claude.new_conversation_count
-            + t3code.new_conversation_count;
-        let total_synced_conversations = codex.synced_conversation_count
-            + antigravity.synced_conversation_count
-            + claude.synced_conversation_count
-            + t3code.synced_conversation_count;
-        let total_messages =
-            codex.message_count + antigravity.message_count + claude.message_count + t3code.message_count;
-        let total_title_updates = codex.title_update_count
-            + antigravity.title_update_count
-            + claude.title_update_count
-            + t3code.title_update_count;
-        let total_archive_state_changes = codex.archive_state_change_count
-            + antigravity.archive_state_change_count
-            + claude.archive_state_change_count
-            + t3code.archive_state_change_count;
-
-        Ok(AllHarnessSyncReport {
-            codex,
-            antigravity,
-            claude,
-            t3code,
-            total_scanned,
-            total_new_conversations,
-            total_synced_conversations,
-            total_messages,
-            total_title_updates,
-            total_archive_state_changes,
-            synced_at: chrono::Utc::now().to_rfc3339(),
-        })
-    })
-    .await
+    run_blocking(move || Ok(sync_all_harnesses_blocking(&db, &vault_paths, &prism_paths))).await
 }
 
 #[tauri::command]
@@ -248,6 +257,24 @@ pub async fn open_archived_conversations_folder(
 #[tauri::command]
 pub fn get_machine_name() -> String {
     detect_machine_name()
+}
+
+#[tauri::command]
+pub async fn get_machine_archive_config(
+    state: State<'_, AppState>,
+) -> Result<MachineArchiveConfigState, String> {
+    let data_dir = state.prism.paths.data_dir.clone();
+    let is_portable = state.prism.paths.is_portable;
+    run_blocking(move || Ok(archive_load_machine_config(&data_dir, is_portable))).await
+}
+
+#[tauri::command]
+pub async fn save_machine_archive_config(
+    state: State<'_, AppState>,
+    config: MachineArchiveConfig,
+) -> Result<MachineArchiveConfigState, String> {
+    let data_dir = state.prism.paths.data_dir.clone();
+    run_blocking(move || archive_save_machine_config(&data_dir, config)).await
 }
 
 #[tauri::command]

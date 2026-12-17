@@ -1,5 +1,7 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ChevronLeft,
+  ChevronRight,
   ExternalLink,
   FolderSearch,
   Maximize2,
@@ -11,8 +13,21 @@ import {
   isTauriRuntime,
   openFileInSystem,
   revealInExplorer,
+  scanWorkspace,
 } from '@/api/client';
 import { buildAssetStreamUrl, formatFileSize } from '@/utils/pathUtils';
+import {
+  getParentDirPath,
+  normalizePathKey,
+  pathsEqual,
+} from '@/utils/workspaceUtils';
+
+export interface ImageGalleryItem {
+  path: string;
+  slashPath: string;
+  name: string;
+  sizeBytes?: number;
+}
 
 interface ImagePaneProps {
   filePath: string;
@@ -20,6 +35,9 @@ interface ImagePaneProps {
   name: string;
   sizeBytes?: number;
   assetBaseUrl: string;
+  isActive?: boolean;
+  siblingImages?: ImageGalleryItem[];
+  onNavigateImage?: (item: ImageGalleryItem) => void;
 }
 
 type BgMode = 'checker' | 'light' | 'dark';
@@ -27,8 +45,34 @@ type BgMode = 'checker' | 'light' | 'dark';
 const MIN_ZOOM = 0.1;
 const MAX_ZOOM = 8;
 
+// Cache sibling image lists for standalone files opened outside mounted workspace roots
+const standaloneSiblingCache = new Map<string, ImageGalleryItem[]>();
+
 function clampZoom(value: number): number {
   return Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, Number(value.toFixed(3))));
+}
+
+function isArrowNavBlockedByElement(el: HTMLElement | null, key: string): boolean {
+  if (!el) return false;
+  const tag = el.tagName?.toLowerCase();
+  if (tag === 'input' || tag === 'textarea' || tag === 'select') return true;
+  if (el.isContentEditable) return true;
+  if (
+    el.closest?.(
+      '.cm-editor, .monaco-editor, .xterm, [contenteditable="true"], [role="dialog"], [data-lightbox-modal="true"]'
+    )
+  ) {
+    return true;
+  }
+  // Sidebar tree handles ArrowDown/ArrowUp directly and previews images in-place;
+  // skip vertical arrows here to avoid double-stepping while still letting ←/→ work.
+  if (
+    (key === 'ArrowDown' || key === 'ArrowUp') &&
+    el.closest?.('[data-sidebar-tree="true"]')
+  ) {
+    return true;
+  }
+  return false;
 }
 
 export const ImagePane: React.FC<ImagePaneProps> = ({
@@ -37,6 +81,9 @@ export const ImagePane: React.FC<ImagePaneProps> = ({
   name,
   sizeBytes,
   assetBaseUrl,
+  isActive = true,
+  siblingImages,
+  onNavigateImage,
 }) => {
   const [reloadKey, setReloadKey] = useState(0);
   const [zoom, setZoom] = useState<number | 'fit'>('fit');
@@ -47,6 +94,13 @@ export const ImagePane: React.FC<ImagePaneProps> = ({
   const [loadError, setLoadError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [isPanning, setIsPanning] = useState(false);
+  const [standaloneSiblings, setStandaloneSiblings] = useState<ImageGalleryItem[]>(
+    () => {
+      const parentDir = getParentDirPath(filePath);
+      if (!parentDir) return [];
+      return standaloneSiblingCache.get(normalizePathKey(parentDir)) ?? [];
+    }
+  );
 
   const hostRef = useRef<HTMLDivElement>(null);
   const imgRef = useRef<HTMLImageElement>(null);
@@ -70,6 +124,116 @@ export const ImagePane: React.FC<ImagePaneProps> = ({
     setActionError(null);
     setZoom('fit');
   }, [filePath]);
+
+  // Fallback discovery for standalone images opened outside mounted workspace roots
+  useEffect(() => {
+    if (!onNavigateImage || (siblingImages && siblingImages.length > 1)) {
+      return;
+    }
+    const parentDir = getParentDirPath(filePath);
+    if (!parentDir) return;
+    const cacheKey = normalizePathKey(parentDir);
+    const cached = standaloneSiblingCache.get(cacheKey);
+    if (cached) {
+      setStandaloneSiblings(cached);
+      return;
+    }
+    if (!isTauriRuntime()) return;
+
+    let cancelled = false;
+    void scanWorkspace(parentDir)
+      .then((tree) => {
+        if (cancelled) return;
+        const images: ImageGalleryItem[] = tree.children
+          .filter((c) => c.kind === 'image')
+          .map((c) => ({
+            path: c.path,
+            slashPath: c.slashPath,
+            name: c.name,
+            sizeBytes: c.sizeBytes,
+          }));
+        standaloneSiblingCache.set(cacheKey, images);
+        setStandaloneSiblings(images);
+      })
+      .catch(() => {
+        // Ignore scan failures for restricted directories
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [filePath, onNavigateImage, siblingImages]);
+
+  const gallery = useMemo<ImageGalleryItem[]>(() => {
+    if (siblingImages && siblingImages.length > 1) return siblingImages;
+    if (standaloneSiblings.length > 1) return standaloneSiblings;
+    if (siblingImages && siblingImages.length > 0) return siblingImages;
+    return [{ path: filePath, slashPath, name, sizeBytes }];
+  }, [filePath, name, siblingImages, sizeBytes, slashPath, standaloneSiblings]);
+
+  const currentIndex = useMemo(
+    () => gallery.findIndex((item) => pathsEqual(item.path, filePath)),
+    [filePath, gallery]
+  );
+
+  const canNavigate =
+    Boolean(onNavigateImage) && gallery.length > 1 && currentIndex >= 0;
+
+  const stepImage = useCallback(
+    (delta: 1 | -1) => {
+      if (!onNavigateImage || gallery.length <= 1 || currentIndex < 0) return;
+      const nextIdx = (currentIndex + delta + gallery.length) % gallery.length;
+      const nextItem = gallery[nextIdx];
+      if (nextItem && !pathsEqual(nextItem.path, filePath)) {
+        onNavigateImage(nextItem);
+      }
+    },
+    [currentIndex, filePath, gallery, onNavigateImage]
+  );
+
+  // Keyboard navigation: ArrowDown / ArrowRight -> next image, ArrowUp / ArrowLeft -> previous image
+  useEffect(() => {
+    if (!isActive || !canNavigate) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) {
+        return;
+      }
+      const isNext = e.key === 'ArrowDown' || e.key === 'ArrowRight';
+      const isPrev = e.key === 'ArrowUp' || e.key === 'ArrowLeft';
+      if (!isNext && !isPrev) return;
+
+      const eventTarget = e.target as HTMLElement | null;
+      const activeEl = document.activeElement as HTMLElement | null;
+      if (
+        isArrowNavBlockedByElement(eventTarget, e.key) ||
+        isArrowNavBlockedByElement(activeEl, e.key)
+      ) {
+        return;
+      }
+
+      e.preventDefault();
+      stepImage(isNext ? 1 : -1);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [canNavigate, isActive, stepImage]);
+
+  // Preload previous and next sibling images for instant 0ms flipping
+  useEffect(() => {
+    if (!canNavigate || !assetBaseUrl) return;
+    const nextItem = gallery[(currentIndex + 1) % gallery.length];
+    const prevItem = gallery[(currentIndex - 1 + gallery.length) % gallery.length];
+    const toPreload = [nextItem, prevItem].filter(
+      (item, idx, arr): item is ImageGalleryItem =>
+        Boolean(item) &&
+        !pathsEqual(item.path, filePath) &&
+        arr.findIndex((other) => other && pathsEqual(other.path, item.path)) === idx
+    );
+    toPreload.forEach((item) => {
+      const img = new window.Image();
+      img.src = `${buildAssetStreamUrl(assetBaseUrl, item.slashPath)}?v=0`;
+    });
+  }, [assetBaseUrl, canNavigate, currentIndex, filePath, gallery]);
 
   const getEffectiveZoom = useCallback((): number => {
     if (zoomRef.current !== 'fit') return zoomRef.current;
@@ -249,6 +413,39 @@ export const ImagePane: React.FC<ImagePaneProps> = ({
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0">
+          {canNavigate && (
+            <div
+              className="flex items-center rounded border px-1 py-0.5"
+              style={{
+                borderColor: 'var(--dp-border-strong)',
+                backgroundColor: 'var(--dp-surface)',
+              }}
+              title="使用键盘 ↓/→ 查看下一张，↑/← 查看上一张"
+            >
+              <button
+                type="button"
+                aria-label="上一张图片"
+                onClick={() => stepImage(-1)}
+                title="上一张图片 (↑ / ←)"
+                className="p-0.5 hover:opacity-75 transition"
+              >
+                <ChevronLeft className="w-3.5 h-3.5" />
+              </button>
+              <span className="px-1.5 font-mono text-[11px] tabular-nums min-w-[40px] text-center">
+                {currentIndex + 1} / {gallery.length}
+              </span>
+              <button
+                type="button"
+                aria-label="下一张图片"
+                onClick={() => stepImage(1)}
+                title="下一张图片 (↓ / →)"
+                className="p-0.5 hover:opacity-75 transition"
+              >
+                <ChevronRight className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
           <div
             className="flex items-center rounded border px-1 py-0.5"
             style={{
@@ -363,93 +560,130 @@ export const ImagePane: React.FC<ImagePaneProps> = ({
       )}
 
       {/* Scrollable Viewport: flex + m-auto shrink-0 prevents flexbox from crushing zoomed images or clipping top/left */}
-      <div
-        ref={hostRef}
-        onMouseDown={handleMouseDown}
-        style={bgStyle}
-        className={`flex-1 min-h-0 overflow-auto flex p-6 ${
-          zoom !== 'fit'
-            ? isPanning
-              ? 'cursor-grabbing'
-              : 'cursor-grab'
-            : ''
-        }`}
-      >
-        {loadError ? (
-          <div
-            className="m-auto max-w-md rounded-xl border p-5 text-center space-y-3 shadow-lg text-xs"
-            style={{
-              backgroundColor: 'var(--dp-surface)',
-              borderColor: 'var(--dp-border-strong)',
-              color: 'var(--dp-text)',
-            }}
-          >
-            <div className="font-semibold text-rose-600 dark:text-rose-400">
-              图片无法在内置视图中加载
-            </div>
-            <p style={{ color: 'var(--dp-text-secondary)' }}>{loadError}</p>
-            <div className="flex justify-center gap-2 pt-1">
-              <button
-                type="button"
-                onClick={() => void handleOpenExternal()}
-                className="px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-semibold"
-              >
-                用系统默认程序打开
-              </button>
-              <button
-                type="button"
-                onClick={() => void revealInExplorer(filePath)}
-                className="px-3 py-1.5 rounded-lg border font-medium"
-                style={{ borderColor: 'var(--dp-border-strong)' }}
-              >
-                在资源管理器中定位
-              </button>
-            </div>
-          </div>
-        ) : (
-          <img
-            ref={imgRef}
-            key={`${slashPath}-${reloadKey}`}
-            src={streamUrl}
-            alt={name}
-            draggable={false}
-            onDoubleClick={() => setZoom((z) => (z === 'fit' ? 1 : 'fit'))}
-            onLoad={(e) => {
-              const img = e.currentTarget;
-              const w = img.naturalWidth || img.clientWidth || 800;
-              const h = img.naturalHeight || img.clientHeight || 600;
-              setDimensions({ w, h });
-              setLoadError(null);
-            }}
-            onError={() =>
-              setLoadError('图片格式暂不被 WebView 原生支持，或文件路径已变更。')
-            }
-            style={
-              zoom === 'fit'
-                ? {
-                    maxWidth: '100%',
-                    maxHeight: '100%',
-                    objectFit: 'contain',
-                  }
-                : scaledWidth && scaledHeight
-                  ? {
-                      width: `${scaledWidth}px`,
-                      height: `${scaledHeight}px`,
-                      minWidth: `${scaledWidth}px`,
-                      minHeight: `${scaledHeight}px`,
-                      maxWidth: 'none',
-                      maxHeight: 'none',
-                    }
-                  : {
-                      transform: `scale(${zoom})`,
-                      transformOrigin: 'center center',
-                      maxWidth: 'none',
-                      maxHeight: 'none',
-                    }
-            }
-            className="m-auto shrink-0 shadow-md rounded-sm select-none"
-          />
+      <div className="relative flex-1 min-h-0 flex group/img-nav overflow-hidden">
+        {canNavigate && (
+          <>
+            <button
+              type="button"
+              aria-label="切换到上一张图片"
+              title="上一张图片 (↑ / ←)"
+              onMouseDown={(e) => e.stopPropagation()}
+              onClick={() => stepImage(-1)}
+              className="absolute left-3 top-1/2 -translate-y-1/2 z-10 h-9 w-9 rounded-full flex items-center justify-center shadow-md border backdrop-blur-sm opacity-0 group-hover/img-nav:opacity-90 hover:!opacity-100 focus-visible:opacity-100 transition"
+              style={{
+                backgroundColor: 'var(--dp-surface)',
+                borderColor: 'var(--dp-border-strong)',
+                color: 'var(--dp-text)',
+              }}
+            >
+              <ChevronLeft className="w-4 h-4" />
+            </button>
+            <button
+              type="button"
+              aria-label="切换到下一张图片"
+              title="下一张图片 (↓ / →)"
+              onMouseDown={(e) => e.stopPropagation()}
+              onClick={() => stepImage(1)}
+              className="absolute right-3 top-1/2 -translate-y-1/2 z-10 h-9 w-9 rounded-full flex items-center justify-center shadow-md border backdrop-blur-sm opacity-0 group-hover/img-nav:opacity-90 hover:!opacity-100 focus-visible:opacity-100 transition"
+              style={{
+                backgroundColor: 'var(--dp-surface)',
+                borderColor: 'var(--dp-border-strong)',
+                color: 'var(--dp-text)',
+              }}
+            >
+              <ChevronRight className="w-4 h-4" />
+            </button>
+          </>
         )}
+
+        <div
+          ref={hostRef}
+          onMouseDown={handleMouseDown}
+          style={bgStyle}
+          className={`flex-1 min-h-0 overflow-auto flex p-6 ${
+            zoom !== 'fit'
+              ? isPanning
+                ? 'cursor-grabbing'
+                : 'cursor-grab'
+              : ''
+          }`}
+        >
+          {loadError ? (
+            <div
+              className="m-auto max-w-md rounded-xl border p-5 text-center space-y-3 shadow-lg text-xs"
+              style={{
+                backgroundColor: 'var(--dp-surface)',
+                borderColor: 'var(--dp-border-strong)',
+                color: 'var(--dp-text)',
+              }}
+            >
+              <div className="font-semibold text-rose-600 dark:text-rose-400">
+                图片无法在内置视图中加载
+              </div>
+              <p style={{ color: 'var(--dp-text-secondary)' }}>{loadError}</p>
+              <div className="flex justify-center gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => void handleOpenExternal()}
+                  className="px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-semibold"
+                >
+                  用系统默认程序打开
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void revealInExplorer(filePath)}
+                  className="px-3 py-1.5 rounded-lg border font-medium"
+                  style={{ borderColor: 'var(--dp-border-strong)' }}
+                >
+                  在资源管理器中定位
+                </button>
+              </div>
+            </div>
+          ) : (
+            <img
+              ref={imgRef}
+              key={`${slashPath}-${reloadKey}`}
+              src={streamUrl}
+              alt={name}
+              draggable={false}
+              onDoubleClick={() => setZoom((z) => (z === 'fit' ? 1 : 'fit'))}
+              onLoad={(e) => {
+                const img = e.currentTarget;
+                const w = img.naturalWidth || img.clientWidth || 800;
+                const h = img.naturalHeight || img.clientHeight || 600;
+                setDimensions({ w, h });
+                setLoadError(null);
+              }}
+              onError={() =>
+                setLoadError('图片格式暂不被 WebView 原生支持，或文件路径已变更。')
+              }
+              style={
+                zoom === 'fit'
+                  ? {
+                      maxWidth: '100%',
+                      maxHeight: '100%',
+                      objectFit: 'contain',
+                    }
+                  : scaledWidth && scaledHeight
+                    ? {
+                        width: `${scaledWidth}px`,
+                        height: `${scaledHeight}px`,
+                        minWidth: `${scaledWidth}px`,
+                        minHeight: `${scaledHeight}px`,
+                        maxWidth: 'none',
+                        maxHeight: 'none',
+                      }
+                    : {
+                        transform: `scale(${zoom})`,
+                        transformOrigin: 'center center',
+                        maxWidth: 'none',
+                        maxHeight: 'none',
+                      }
+              }
+              className="m-auto shrink-0 shadow-md rounded-sm select-none"
+            />
+          )}
+        </div>
       </div>
     </div>
   );

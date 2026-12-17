@@ -779,7 +779,8 @@ export const AgentDockPanel: React.FC<AgentDockPanelProps> = ({
   const activeSessionRef = useRef<AgentSessionLoaded | null>(activeSession);
   const isStreamingRef = useRef<boolean>(isStreaming);
   const isNewClaudeSessionRef = useRef<boolean>(false);
-  const turnHadMutationsRef = useRef<boolean>(false);
+  const unnotifiedMutationsRef = useRef<boolean>(false);
+  const mutatingToolIdsRef = useRef<Set<string>>(new Set());
   const onAgentFilesMaybeChangedRef = useRef(onAgentFilesMaybeChanged);
 
   useEffect(() => {
@@ -979,6 +980,7 @@ export const AgentDockPanel: React.FC<AgentDockPanelProps> = ({
         ) {
           setMessages(ev.messages);
           flashSyncPulse(`已从 ${ev.source} 实时同步最新对话`);
+          onAgentFilesMaybeChangedRef.current?.();
         }
         return;
       }
@@ -1059,8 +1061,15 @@ export const AgentDockPanel: React.FC<AgentDockPanelProps> = ({
           break;
         }
         case 'tool_start': {
-          if (ev.tool.kind === 'edit' || ev.tool.kind === 'command') {
-            turnHadMutationsRef.current = true;
+          const isMutatingTool =
+            ev.tool.kind === 'edit' ||
+            ev.tool.kind === 'command' ||
+            /(write|edit|replace|patch|bash|powershell|cmd|run_command|filechange)/i.test(
+              ev.tool.name || ''
+            );
+          if (isMutatingTool) {
+            mutatingToolIdsRef.current.add(ev.tool.id);
+            unnotifiedMutationsRef.current = true;
           }
           setMessages((prev) => {
             const next = [...prev];
@@ -1113,6 +1122,14 @@ export const AgentDockPanel: React.FC<AgentDockPanelProps> = ({
             }
             return prev;
           });
+          if (
+            ev.status === 'completed' &&
+            mutatingToolIdsRef.current.has(ev.toolId)
+          ) {
+            mutatingToolIdsRef.current.delete(ev.toolId);
+            unnotifiedMutationsRef.current = false;
+            onAgentFilesMaybeChangedRef.current?.();
+          }
           break;
         }
         case 'session_updated': {
@@ -1149,8 +1166,9 @@ export const AgentDockPanel: React.FC<AgentDockPanelProps> = ({
             }
             return prev;
           });
-          if (turnHadMutationsRef.current) {
-            turnHadMutationsRef.current = false;
+          mutatingToolIdsRef.current.clear();
+          if (unnotifiedMutationsRef.current) {
+            unnotifiedMutationsRef.current = false;
             onAgentFilesMaybeChangedRef.current?.();
           }
           void refreshSessionsAndModels(ev.provider, true);
@@ -1317,7 +1335,8 @@ export const AgentDockPanel: React.FC<AgentDockPanelProps> = ({
 
       setMessages((prev) => [...prev, userMsg, streamingPlaceholder]);
       setIsStreaming(true);
-      turnHadMutationsRef.current = false;
+      unnotifiedMutationsRef.current = false;
+      mutatingToolIdsRef.current.clear();
 
       const isNewClaude =
         session.provider === 'claude' && isNewClaudeSessionRef.current;

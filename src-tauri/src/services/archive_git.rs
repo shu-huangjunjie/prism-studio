@@ -7,6 +7,207 @@ use serde::{Deserialize, Serialize};
 use super::data_service::detect_machine_name;
 use crate::util::normalize_windows_path;
 
+pub const ARCHIVE_CONFIG_FILENAME: &str = "archive-config.json";
+
+fn default_archive_branch() -> String {
+    "main".to_string()
+}
+
+fn default_archive_format() -> String {
+    "both".to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Persistent, Agent-writable archive sync configuration stored at
+/// `<PrismStudio data_dir>/archive-config.json`.
+/// Accepts both camelCase and snake_case keys when edited by external Agents/scripts.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MachineArchiveConfig {
+    #[serde(default, alias = "target_dir")]
+    pub target_dir: String,
+    #[serde(default, alias = "remote_url")]
+    pub remote_url: String,
+    #[serde(default = "default_archive_branch")]
+    pub branch: String,
+    #[serde(default, alias = "machine_name")]
+    pub machine_name: String,
+    #[serde(default = "default_true", alias = "group_by_machine_dir")]
+    pub group_by_machine_dir: bool,
+    #[serde(default = "default_archive_format")]
+    pub format: String,
+    #[serde(default = "default_true", alias = "sync_before_export")]
+    pub sync_before_export: bool,
+    #[serde(default = "default_true", alias = "include_archived")]
+    pub include_archived: bool,
+    #[serde(default, alias = "updated_at")]
+    pub updated_at: Option<String>,
+}
+
+impl Default for MachineArchiveConfig {
+    fn default() -> Self {
+        Self {
+            target_dir: String::new(),
+            remote_url: String::new(),
+            branch: default_archive_branch(),
+            machine_name: String::new(),
+            group_by_machine_dir: true,
+            format: default_archive_format(),
+            sync_before_export: true,
+            include_archived: true,
+            updated_at: None,
+        }
+    }
+}
+
+impl MachineArchiveConfig {
+    pub fn normalized(mut self) -> Self {
+        let dir = self.target_dir.trim();
+        self.target_dir = if dir.is_empty() {
+            String::new()
+        } else {
+            normalize_windows_path(dir)
+        };
+        self.remote_url = self.remote_url.trim().to_string();
+        let br = self.branch.trim();
+        self.branch = if br.is_empty() {
+            default_archive_branch()
+        } else {
+            br.to_string()
+        };
+        self.machine_name = self.machine_name.trim().to_string();
+        self.format = match self.format.trim().to_ascii_lowercase().as_str() {
+            "markdown" => "markdown".to_string(),
+            "json" => "json".to_string(),
+            _ => "both".to_string(),
+        };
+        self
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MachineArchiveConfigState {
+    pub config: MachineArchiveConfig,
+    pub config_path: String,
+    pub exists: bool,
+    pub detected_machine_name: String,
+    pub exe_path: Option<String>,
+    pub known_machines: Vec<String>,
+}
+
+pub fn list_known_archive_machines(target_dir: &str) -> Vec<String> {
+    let trimmed = target_dir.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let machines_dir = PathBuf::from(normalize_windows_path(trimmed)).join("machines");
+    if !machines_dir.is_dir() {
+        return Vec::new();
+    }
+    let mut names = Vec::new();
+    if let Ok(entries) = fs::read_dir(&machines_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                    if !name.starts_with('.') {
+                        names.push(name.to_string());
+                    }
+                }
+            }
+        }
+    }
+    names.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
+    names
+}
+
+fn default_system_archive_config_path() -> Option<PathBuf> {
+    dirs::data_local_dir().map(|d| d.join("PrismStudio").join("data").join(ARCHIVE_CONFIG_FILENAME))
+}
+
+pub fn read_machine_archive_config_file(path: &Path) -> Result<MachineArchiveConfig, String> {
+    let raw = fs::read_to_string(path)
+        .map_err(|e| format!("读取归档配置失败（{}）：{}", path.display(), e))?;
+    let clean = raw.trim_start_matches('\u{feff}').trim();
+    if clean.is_empty() {
+        return Ok(MachineArchiveConfig::default());
+    }
+    serde_json::from_str::<MachineArchiveConfig>(clean)
+        .map(|cfg| cfg.normalized())
+        .map_err(|e| format!("解析归档配置失败（{}）：{}", path.display(), e))
+}
+
+pub fn load_machine_archive_config(data_dir: &Path, is_portable: bool) -> MachineArchiveConfigState {
+    let primary_path = data_dir.join(ARCHIVE_CONFIG_FILENAME);
+    let mut active_path = primary_path.clone();
+    let mut exists = false;
+    let mut config = MachineArchiveConfig::default();
+
+    if primary_path.is_file() {
+        if let Ok(parsed) = read_machine_archive_config_file(&primary_path) {
+            config = parsed;
+            exists = true;
+        }
+    } else if is_portable {
+        if let Some(fallback_path) = default_system_archive_config_path() {
+            if fallback_path != primary_path && fallback_path.is_file() {
+                if let Ok(parsed) = read_machine_archive_config_file(&fallback_path) {
+                    config = parsed;
+                    active_path = fallback_path;
+                    exists = true;
+                }
+            }
+        }
+    }
+
+    let known_machines = list_known_archive_machines(&config.target_dir);
+    let exe_path = std::env::current_exe()
+        .ok()
+        .map(|p| normalize_windows_path(&p.to_string_lossy()));
+
+    MachineArchiveConfigState {
+        config,
+        config_path: normalize_windows_path(&active_path.to_string_lossy()),
+        exists,
+        detected_machine_name: detect_machine_name(),
+        exe_path,
+        known_machines,
+    }
+}
+
+pub fn save_machine_archive_config(
+    data_dir: &Path,
+    config: MachineArchiveConfig,
+) -> Result<MachineArchiveConfigState, String> {
+    fs::create_dir_all(data_dir)
+        .map_err(|e| format!("创建配置目录失败（{}）：{}", data_dir.display(), e))?;
+    let mut normalized = config.normalized();
+    normalized.updated_at = Some(chrono::Utc::now().to_rfc3339());
+    let path = data_dir.join(ARCHIVE_CONFIG_FILENAME);
+    let json = serde_json::to_string_pretty(&normalized)
+        .map_err(|e| format!("序列化归档配置失败：{}", e))?;
+    fs::write(&path, format!("{json}\n"))
+        .map_err(|e| format!("保存归档配置失败（{}）：{}", path.display(), e))?;
+
+    let known_machines = list_known_archive_machines(&normalized.target_dir);
+    let exe_path = std::env::current_exe()
+        .ok()
+        .map(|p| normalize_windows_path(&p.to_string_lossy()));
+
+    Ok(MachineArchiveConfigState {
+        config: normalized,
+        config_path: normalize_windows_path(&path.to_string_lossy()),
+        exists: true,
+        detected_machine_name: detect_machine_name(),
+        exe_path,
+        known_machines,
+    })
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GitRepoStatus {
     pub git_available: bool,
@@ -823,6 +1024,66 @@ mod tests {
         assert!(reset_res.summary.contains("已清空旧提交历史"));
         let count_out = run_git(Some(&bare), &["rev-list", "--count", "refs/heads/main"]).unwrap();
         assert_eq!(count_out.stdout.trim(), "1");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_machine_archive_config_roundtrip_and_agent_snake_case_bom_tolerance() {
+        let root = std::env::temp_dir().join(format!("cv_archive_cfg_{}", uuid::Uuid::new_v4()));
+        let data_dir = root.join("data");
+        let repo_dir = root.join("repo");
+        fs::create_dir_all(repo_dir.join("machines/LEIZUOSHENG-RTX")).unwrap();
+        fs::create_dir_all(repo_dir.join("machines/4060TI")).unwrap();
+
+        // Save camelCase config via service
+        let saved = save_machine_archive_config(
+            &data_dir,
+            MachineArchiveConfig {
+                target_dir: repo_dir.to_string_lossy().to_string(),
+                remote_url: "https://github.com/shu-huangjunjie/ai-conversations-backup.git"
+                    .to_string(),
+                branch: "main".to_string(),
+                machine_name: "4060TI".to_string(),
+                group_by_machine_dir: true,
+                format: "both".to_string(),
+                sync_before_export: true,
+                include_archived: true,
+                updated_at: None,
+            },
+        )
+        .expect("save archive config");
+        assert!(saved.exists);
+        assert_eq!(saved.config.machine_name, "4060TI");
+        assert_eq!(
+            saved.known_machines,
+            vec!["4060TI".to_string(), "LEIZUOSHENG-RTX".to_string()]
+        );
+
+        let loaded = load_machine_archive_config(&data_dir, false);
+        assert!(loaded.exists);
+        assert_eq!(loaded.config.machine_name, "4060TI");
+        assert_eq!(
+            loaded.config.remote_url,
+            "https://github.com/shu-huangjunjie/ai-conversations-backup.git"
+        );
+
+        // External Agent writes snake_case JSON with UTF-8 BOM (PowerShell Set-Content -Encoding UTF8)
+        let agent_json = format!(
+            "\u{feff}{{\n  \"target_dir\": \"{}\",\n  \"remote_url\": \"https://github.com/demo/private-vault.git\",\n  \"branch\": \"main\",\n  \"machine_name\": \"LAB-4090\",\n  \"group_by_machine_dir\": true,\n  \"format\": \"markdown\",\n  \"sync_before_export\": false,\n  \"include_archived\": true\n}}",
+            repo_dir.to_string_lossy().replace('\\', "\\\\")
+        );
+        fs::write(data_dir.join(ARCHIVE_CONFIG_FILENAME), agent_json).unwrap();
+
+        let reloaded = load_machine_archive_config(&data_dir, false);
+        assert!(reloaded.exists);
+        assert_eq!(reloaded.config.machine_name, "LAB-4090");
+        assert_eq!(
+            reloaded.config.remote_url,
+            "https://github.com/demo/private-vault.git"
+        );
+        assert_eq!(reloaded.config.format, "markdown");
+        assert!(!reloaded.config.sync_before_export);
 
         let _ = fs::remove_dir_all(&root);
     }

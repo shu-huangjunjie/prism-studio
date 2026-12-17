@@ -327,8 +327,258 @@ fn setup_system_tray(app: &mut tauri::App) {
     let _ = builder.build(app);
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct HeadlessArchiveCliReport {
+    ok: bool,
+    mode: String,
+    config_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    export: Option<services::MachineArchiveResult>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    push: Option<services::GitArchivePushResult>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+fn execute_headless_archive_cli(
+    mode: &str,
+    config_override: Option<PathBuf>,
+    skip_harness_sync: bool,
+) -> Result<HeadlessArchiveCliReport, HeadlessArchiveCliReport> {
+    let prism_paths = match PrismAppPaths::discover() {
+        Ok(p) => p,
+        Err(e) => {
+            return Err(HeadlessArchiveCliReport {
+                ok: false,
+                mode: mode.to_string(),
+                config_path: String::new(),
+                export: None,
+                push: None,
+                error: Some(format!("初始化 PrismStudio 路径失败：{e}")),
+            });
+        }
+    };
+
+    let (config, config_path) = if let Some(custom_path) = config_override {
+        let p_str = util::normalize_windows_path(&custom_path.to_string_lossy());
+        match services::read_machine_archive_config_file(&custom_path) {
+            Ok(cfg) => (cfg, p_str),
+            Err(e) => {
+                return Err(HeadlessArchiveCliReport {
+                    ok: false,
+                    mode: mode.to_string(),
+                    config_path: p_str,
+                    export: None,
+                    push: None,
+                    error: Some(e),
+                });
+            }
+        }
+    } else {
+        let loaded = services::load_machine_archive_config(
+            &prism_paths.data_dir,
+            prism_paths.is_portable,
+        );
+        if !loaded.exists {
+            return Err(HeadlessArchiveCliReport {
+                ok: false,
+                mode: mode.to_string(),
+                config_path: loaded.config_path.clone(),
+                export: None,
+                push: None,
+                error: Some(format!(
+                    "未找到归档配置文件：{}，请先创建 archive-config.json 或在 PrismStudio 中保存配置",
+                    loaded.config_path
+                )),
+            });
+        }
+        (loaded.config, loaded.config_path)
+    };
+
+    let target_dir = config.target_dir.trim().to_string();
+    if target_dir.is_empty() {
+        return Err(HeadlessArchiveCliReport {
+            ok: false,
+            mode: mode.to_string(),
+            config_path,
+            export: None,
+            push: None,
+            error: Some("archive-config.json 中缺少 targetDir（本地仓库保存目录）".to_string()),
+        });
+    }
+    if mode == "sync" && config.remote_url.trim().is_empty() {
+        return Err(HeadlessArchiveCliReport {
+            ok: false,
+            mode: mode.to_string(),
+            config_path,
+            export: None,
+            push: None,
+            error: Some("archive-config.json 中缺少 remoteUrl（GitHub 私有仓库地址）".to_string()),
+        });
+    }
+
+    let vault_paths = match AppPaths::discover(None) {
+        Ok(p) => p,
+        Err(e) => {
+            return Err(HeadlessArchiveCliReport {
+                ok: false,
+                mode: mode.to_string(),
+                config_path,
+                export: None,
+                push: None,
+                error: Some(format!("初始化会话数据目录失败：{e}")),
+            });
+        }
+    };
+
+    let db = match Database::new(&vault_paths.database, &vault_paths.backups) {
+        Ok(d) => d,
+        Err(e) => {
+            return Err(HeadlessArchiveCliReport {
+                ok: false,
+                mode: mode.to_string(),
+                config_path,
+                export: None,
+                push: None,
+                error: Some(format!("打开会话数据库失败：{e}")),
+            });
+        }
+    };
+
+    if config.sync_before_export && !skip_harness_sync {
+        let _ = commands::system_commands::sync_all_harnesses_blocking(
+            &db,
+            &vault_paths,
+            &prism_paths,
+        );
+    }
+
+    let export_opts = services::MachineArchiveOptions {
+        target_dir: target_dir.clone(),
+        format: config.format.clone(),
+        include_archived: config.include_archived,
+        machine_name: (!config.machine_name.trim().is_empty()).then(|| config.machine_name.clone()),
+        group_by_machine_dir: config.group_by_machine_dir,
+        pull_before_export: mode == "sync",
+        clean_existing: false,
+    };
+
+    let export_res = match services::DataService::new(&db).export_machine_archive(&export_opts) {
+        Ok(res) => res,
+        Err(e) => {
+            return Err(HeadlessArchiveCliReport {
+                ok: false,
+                mode: mode.to_string(),
+                config_path,
+                export: None,
+                push: None,
+                error: Some(format!("导出本机会话归档失败：{e}")),
+            });
+        }
+    };
+
+    if mode != "sync" {
+        return Ok(HeadlessArchiveCliReport {
+            ok: true,
+            mode: mode.to_string(),
+            config_path,
+            export: Some(export_res),
+            push: None,
+            error: None,
+        });
+    }
+
+    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+    let push_opts = services::GitArchivePushOptions {
+        target_dir,
+        remote_url: Some(config.remote_url.clone()),
+        branch: Some(config.branch.clone()),
+        commit_message: Some(format!(
+            "backup({}): {} conversations ({})",
+            export_res.machine_name, export_res.total_conversations, today
+        )),
+        git_user_name: None,
+        git_user_email: None,
+        reset_history: false,
+    };
+
+    match services::push_machine_archive_to_github(&push_opts) {
+        Ok(push_res) => Ok(HeadlessArchiveCliReport {
+            ok: true,
+            mode: mode.to_string(),
+            config_path,
+            export: Some(export_res),
+            push: Some(push_res),
+            error: None,
+        }),
+        Err(e) => Err(HeadlessArchiveCliReport {
+            ok: false,
+            mode: mode.to_string(),
+            config_path,
+            export: Some(export_res),
+            push: None,
+            error: Some(e),
+        }),
+    }
+}
+
+/// Handles headless CLI invocations (`--archive-sync` / `--archive-export`) before Tauri GUI init,
+/// allowing external AI Agents or scripts to run PrismStudio's exact native archive pipeline.
+fn try_handle_headless_archive_cli() -> bool {
+    let args: Vec<String> = std::env::args().collect();
+    let mut mode: Option<&'static str> = None;
+    let mut config_override: Option<PathBuf> = None;
+    let mut result_file: Option<PathBuf> = None;
+    let mut skip_harness_sync = false;
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--archive-sync" => mode = Some("sync"),
+            "--archive-export" => mode = Some("export"),
+            "--no-sync" => skip_harness_sync = true,
+            "--config" if i + 1 < args.len() => {
+                config_override = Some(PathBuf::from(util::normalize_windows_path(&args[i + 1])));
+                i += 1;
+            }
+            "--result-file" if i + 1 < args.len() => {
+                result_file = Some(PathBuf::from(util::normalize_windows_path(&args[i + 1])));
+                i += 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    let Some(mode) = mode else {
+        return false;
+    };
+
+    let (exit_code, report) = match execute_headless_archive_cli(mode, config_override, skip_harness_sync) {
+        Ok(r) => (0, r),
+        Err(r) => (1, r),
+    };
+
+    if let Ok(json) = serde_json::to_string_pretty(&report) {
+        if let Some(out_path) = result_file {
+            if let Some(parent) = out_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(&out_path, format!("{json}\n"));
+        }
+        println!("{json}");
+    }
+
+    std::process::exit(exit_code);
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    if try_handle_headless_archive_cli() {
+        return;
+    }
+
     let initial_actions = match prism::bridge::parse_startup_or_forward_to_running_prism() {
         Ok(actions) => actions,
         Err(()) => return,
@@ -578,6 +828,8 @@ pub fn run() {
             commands::set_archived_conversations_dir,
             commands::open_archived_conversations_folder,
             commands::get_machine_name,
+            commands::get_machine_archive_config,
+            commands::save_machine_archive_config,
             commands::export_machine_archive,
             commands::import_machine_archive,
             commands::list_archive_workspaces,

@@ -1,14 +1,37 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
-import { ImagePane } from './ImagePane';
+import type { FileTreeNode } from '@/types';
+import { findSiblingImagesInTrees } from '@/utils/workspaceUtils';
+import { ImagePane, type ImageGalleryItem } from './ImagePane';
 
 afterEach(cleanup);
+
+const SIBLING_IMAGES: ImageGalleryItem[] = [
+  {
+    path: 'D:\\huangjunjie\\figs\\fig1.png',
+    slashPath: 'D:/huangjunjie/figs/fig1.png',
+    name: 'fig1.png',
+    sizeBytes: 102400,
+  },
+  {
+    path: 'D:\\huangjunjie\\figs\\fig2.png',
+    slashPath: 'D:/huangjunjie/figs/fig2.png',
+    name: 'fig2.png',
+    sizeBytes: 204800,
+  },
+  {
+    path: 'D:\\huangjunjie\\figs\\fig3.png',
+    slashPath: 'D:/huangjunjie/figs/fig3.png',
+    name: 'fig3.png',
+    sizeBytes: 307200,
+  },
+];
 
 describe('ImagePane zoom behavior', () => {
   it('prevents native page zoom on Ctrl+Wheel and scales the image with shrink-0 dimensions', () => {
     const { container } = render(
       <ImagePane
-        filePath="D:\\huangjunjie\\tundish_design\\plot.svg"
+        filePath={'D:\\huangjunjie\\tundish_design\\plot.svg'}
         slashPath="D:/huangjunjie/tundish_design/plot.svg"
         name="plot.svg"
         sizeBytes={147000}
@@ -47,5 +70,151 @@ describe('ImagePane zoom behavior', () => {
     // Double click resets back to fit
     fireEvent.doubleClick(img);
     expect(screen.getByText('适应')).toBeTruthy();
+  });
+});
+
+describe('ImagePane keyboard and gallery navigation', () => {
+  it('switches to next/previous sibling image via ArrowDown/ArrowUp/ArrowRight/ArrowLeft and toolbar controls', () => {
+    const onNavigateImage = vi.fn();
+
+    render(
+      <ImagePane
+        filePath={SIBLING_IMAGES[0].path}
+        slashPath={SIBLING_IMAGES[0].slashPath}
+        name={SIBLING_IMAGES[0].name}
+        sizeBytes={SIBLING_IMAGES[0].sizeBytes}
+        assetBaseUrl="http://127.0.0.1:45678"
+        isActive={true}
+        siblingImages={SIBLING_IMAGES}
+        onNavigateImage={onNavigateImage}
+      />
+    );
+
+    expect(screen.getByText('1 / 3')).toBeTruthy();
+
+    fireEvent.keyDown(window, { key: 'ArrowDown' });
+    expect(onNavigateImage).toHaveBeenLastCalledWith(SIBLING_IMAGES[1]);
+
+    fireEvent.keyDown(window, { key: 'ArrowRight' });
+    expect(onNavigateImage).toHaveBeenLastCalledWith(SIBLING_IMAGES[1]);
+
+    // Wraps around cleanly from first image to last image on ArrowUp / ArrowLeft
+    fireEvent.keyDown(window, { key: 'ArrowUp' });
+    expect(onNavigateImage).toHaveBeenLastCalledWith(SIBLING_IMAGES[2]);
+
+    fireEvent.keyDown(window, { key: 'ArrowLeft' });
+    expect(onNavigateImage).toHaveBeenLastCalledWith(SIBLING_IMAGES[2]);
+
+    // Toolbar prev/next buttons also navigate
+    fireEvent.click(screen.getByRole('button', { name: '下一张图片' }));
+    expect(onNavigateImage).toHaveBeenLastCalledWith(SIBLING_IMAGES[1]);
+
+    fireEvent.click(screen.getByRole('button', { name: '上一张图片' }));
+    expect(onNavigateImage).toHaveBeenLastCalledWith(SIBLING_IMAGES[2]);
+  });
+
+  it('ignores arrow keys when pane is inactive, inside text inputs, or when Sidebar tree handles ArrowDown/ArrowUp', () => {
+    const onNavigateImage = vi.fn();
+
+    const { rerender } = render(
+      <div>
+        <input aria-label="search-box" />
+        <div data-sidebar-tree="true" tabIndex={0} data-testid="sidebar-tree" />
+        <ImagePane
+          filePath={SIBLING_IMAGES[0].path}
+          slashPath={SIBLING_IMAGES[0].slashPath}
+          name={SIBLING_IMAGES[0].name}
+          assetBaseUrl="http://127.0.0.1:45678"
+          isActive={true}
+          siblingImages={SIBLING_IMAGES}
+          onNavigateImage={onNavigateImage}
+        />
+      </div>
+    );
+
+    // Focused text input must not trigger image switch
+    const input = screen.getByLabelText('search-box');
+    input.focus();
+    fireEvent.keyDown(input, { key: 'ArrowDown', bubbles: true });
+    expect(onNavigateImage).not.toHaveBeenCalled();
+
+    // Focused sidebar tree handles ArrowDown/ArrowUp itself (prevents double-stepping)
+    const tree = screen.getByTestId('sidebar-tree');
+    tree.focus();
+    fireEvent.keyDown(tree, { key: 'ArrowDown', bubbles: true });
+    fireEvent.keyDown(tree, { key: 'ArrowUp', bubbles: true });
+    expect(onNavigateImage).not.toHaveBeenCalled();
+
+    // ArrowRight still works even when sidebar tree holds focus
+    fireEvent.keyDown(tree, { key: 'ArrowRight', bubbles: true });
+    expect(onNavigateImage).toHaveBeenCalledTimes(1);
+    expect(onNavigateImage).toHaveBeenLastCalledWith(SIBLING_IMAGES[1]);
+
+    // Inactive pane must ignore all arrow keys
+    onNavigateImage.mockClear();
+    (document.activeElement as HTMLElement)?.blur();
+    rerender(
+      <div>
+        <ImagePane
+          filePath={SIBLING_IMAGES[0].path}
+          slashPath={SIBLING_IMAGES[0].slashPath}
+          name={SIBLING_IMAGES[0].name}
+          assetBaseUrl="http://127.0.0.1:45678"
+          isActive={false}
+          siblingImages={SIBLING_IMAGES}
+          onNavigateImage={onNavigateImage}
+        />
+      </div>
+    );
+    fireEvent.keyDown(window, { key: 'ArrowDown' });
+    expect(onNavigateImage).not.toHaveBeenCalled();
+  });
+
+  it('findSiblingImagesInTrees returns only sibling image files in directory order', () => {
+    const root: FileTreeNode = {
+      name: 'proj',
+      path: 'D:\\proj',
+      slashPath: 'D:/proj',
+      kind: 'folder',
+      sizeBytes: 0,
+      children: [
+        {
+          name: 'png',
+          path: 'D:\\proj\\png',
+          slashPath: 'D:/proj/png',
+          kind: 'folder',
+          sizeBytes: 0,
+          children: [
+            {
+              name: 'README.md',
+              path: 'D:\\proj\\png\\README.md',
+              slashPath: 'D:/proj/png/README.md',
+              kind: 'markdown',
+              sizeBytes: 100,
+              children: [],
+            },
+            {
+              name: 'fig1.png',
+              path: 'D:\\proj\\png\\fig1.png',
+              slashPath: 'D:/proj/png/fig1.png',
+              kind: 'image',
+              sizeBytes: 1000,
+              children: [],
+            },
+            {
+              name: 'fig2.png',
+              path: 'D:\\proj\\png\\fig2.png',
+              slashPath: 'D:/proj/png/fig2.png',
+              kind: 'image',
+              sizeBytes: 2000,
+              children: [],
+            },
+          ],
+        },
+      ],
+    };
+
+    const siblings = findSiblingImagesInTrees([root], 'd:/proj/png/fig1.png');
+    expect(siblings.map((n) => n.name)).toEqual(['fig1.png', 'fig2.png']);
   });
 });

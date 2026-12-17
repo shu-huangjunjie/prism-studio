@@ -33,7 +33,7 @@ import {
 } from '@/components/ConsoleDrawer';
 import { FileInfoPane } from '@/components/FileInfoPane';
 import { HtmlPane } from '@/components/HtmlPane';
-import { ImagePane } from '@/components/ImagePane';
+import { ImagePane, type ImageGalleryItem } from '@/components/ImagePane';
 import { MarkdownPane } from '@/components/MarkdownPane';
 import { OutlineToc } from '@/components/OutlineToc';
 import { type CommandItem, QuickOpenModal } from '@/components/QuickOpenModal';
@@ -78,6 +78,7 @@ import {
   countMultiRootFiles,
   createEmptyWorkspaceSession,
   findMatchingMountedRoot,
+  findSiblingImagesInTrees,
   formatWorkspaceSessionLabel,
   getParentDirPath,
   getPathBasename,
@@ -228,6 +229,7 @@ export const PrismWorkbench: React.FC<PrismWorkbenchProps> = ({
     return 460;
   });
   const [isAgentStreaming, setIsAgentStreaming] = useState<boolean>(false);
+  const [externalFileCheckTick, setExternalFileCheckTick] = useState<number>(0);
 
   const toggleAgentPanel = useCallback(() => {
     setAgentPanelOpen((prev) => {
@@ -924,6 +926,7 @@ export const PrismWorkbench: React.FC<PrismWorkbenchProps> = ({
   useEffect(() => {
     const maybeSilentRefresh = () => {
       if (!isVisibleRef.current || !bootstrappedRef.current) return;
+      setExternalFileCheckTick((t) => t + 1);
       if (Date.now() - lastAutoRefreshAtRef.current < 1500) return;
       void refreshWorkspaceTrees(activeWorkspaceIdRef.current);
     };
@@ -2249,6 +2252,79 @@ export const PrismWorkbench: React.FC<PrismWorkbenchProps> = ({
     [activeWorkspace.focusedPane, activeWorkspace.id, openTabInPane]
   );
 
+  // Switch active image tab in-place when browsing sibling images with ↑/↓/←/→ (zero tab explosion!)
+  const navigateImageInPane = useCallback(
+    (
+      wsId: string,
+      paneSide: 'left' | 'right',
+      currentTabId: string | null,
+      nextImage: ImageGalleryItem
+    ) => {
+      updateWorkspaceById(wsId, (ws) => {
+        const list = paneSide === 'right' ? ws.rightTabs : ws.leftTabs;
+        const alreadyOpen = list.find((t) => pathsEqual(t.path, nextImage.path));
+        if (alreadyOpen) {
+          return paneSide === 'right'
+            ? { ...ws, rightActiveId: alreadyOpen.id, focusedPane: 'right' }
+            : { ...ws, leftActiveId: alreadyOpen.id, focusedPane: 'left' };
+        }
+        const replacement: OpenTab = {
+          id: nextImage.path,
+          name: nextImage.name,
+          path: nextImage.path,
+          slashPath: nextImage.slashPath,
+          kind: 'image',
+          sizeBytes: nextImage.sizeBytes,
+        };
+        const curIdx = currentTabId
+          ? list.findIndex((t) => t.id === currentTabId)
+          : -1;
+        const nextList =
+          curIdx >= 0 && list[curIdx].kind === 'image'
+            ? list.map((t, idx) => (idx === curIdx ? replacement : t))
+            : [...list, replacement];
+        return paneSide === 'right'
+          ? {
+              ...ws,
+              rightTabs: nextList,
+              rightActiveId: replacement.id,
+              focusedPane: 'right',
+            }
+          : {
+              ...ws,
+              leftTabs: nextList,
+              leftActiveId: replacement.id,
+              focusedPane: 'left',
+            };
+      });
+    },
+    [updateWorkspaceById]
+  );
+
+  const handlePreviewImageFromSidebar = useCallback(
+    (node: FileTreeNode) => {
+      if (node.kind !== 'image') return;
+      const paneSide = activeWorkspace.focusedPane;
+      const currentActiveId =
+        paneSide === 'right'
+          ? activeWorkspace.rightActiveId
+          : activeWorkspace.leftActiveId;
+      navigateImageInPane(activeWorkspace.id, paneSide, currentActiveId, {
+        path: node.path,
+        slashPath: node.slashPath,
+        name: node.name,
+        sizeBytes: node.sizeBytes,
+      });
+    },
+    [
+      activeWorkspace.focusedPane,
+      activeWorkspace.id,
+      activeWorkspace.leftActiveId,
+      activeWorkspace.rightActiveId,
+      navigateImageInPane,
+    ]
+  );
+
   const handleOpenSearchHit = useCallback(
     (hit: WorkspaceSearchHit) => {
       openTabInPane(
@@ -2668,6 +2744,11 @@ export const PrismWorkbench: React.FC<PrismWorkbenchProps> = ({
               name={tab.name}
               sizeBytes={tab.sizeBytes}
               assetBaseUrl={assetBaseUrl}
+              isActive={isPaneFocusedAndActive}
+              siblingImages={findSiblingImagesInTrees(ws.rootTrees, tab.path)}
+              onNavigateImage={(nextImg) =>
+                navigateImageInPane(ws.id, paneSide, tab.id, nextImg)
+              }
             />
           ) : tab.kind === 'video' ? (
             <Suspense
@@ -2838,6 +2919,7 @@ export const PrismWorkbench: React.FC<PrismWorkbenchProps> = ({
               fontSize={prefs.fontSize}
               contentWidth={prefs.contentWidth}
               isActive={isPaneFocusedAndActive}
+              externalCheckTick={externalFileCheckTick}
               scrollTargetHeadingId={
                 isPaneFocusedAndActive ? scrollHeadingId : null
               }
@@ -2987,6 +3069,7 @@ export const PrismWorkbench: React.FC<PrismWorkbenchProps> = ({
             mode={sidebarMode}
             onChangeMode={setSidebarMode}
             onOpenNode={handleOpenTreeNode}
+            onPreviewImageNode={handlePreviewImageFromSidebar}
             onOpenSearchHit={handleOpenSearchHit}
             onOpenAiSessionNote={handleOpenAiSessionNote}
             onOpenInVault={onOpenInVault}
@@ -3232,6 +3315,7 @@ export const PrismWorkbench: React.FC<PrismWorkbenchProps> = ({
           theme={prefs.theme}
           onStreamingChange={setIsAgentStreaming}
           onAgentFilesMaybeChanged={() => {
+            setExternalFileCheckTick((t) => t + 1);
             void refreshWorkspaceTrees(activeWorkspace.id);
           }}
           onOpenLocalPath={(fp) => void openArbitraryLocalPath(fp, false)}

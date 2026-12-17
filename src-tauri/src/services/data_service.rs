@@ -1525,6 +1525,9 @@ fn write_root_machines_readme(base_dir: &Path) -> Result<bool, String> {
     lines.push(
         "2. **换机整库还原**：`git clone` 本仓库后，在 PrismStudio「会话 → 本机归档 → 换机克隆 / 恢复数据库」中一键导入全部历史对话。".to_string(),
     );
+    lines.push(
+        "3. **新电脑由 AI Agent 自动配置**：克隆本私有仓库后，将配置写入 `%LOCALAPPDATA%\\PrismStudio\\data\\archive-config.json`（若为便携版，先查看 `%LOCALAPPDATA%\\PrismContextBridge\\prism-studio.json` 中的 `dataRoot`），字段包含 `targetDir`、`remoteUrl`、`branch`、`machineName`（请勿与上方已有机器名重名）、`groupByMachineDir: true`、`format: \"both\"`、`syncBeforeExport: true`、`includeArchived: true`；写完后可执行 `prism-studio.exe --archive-sync --result-file <输出json>`，或在 PrismStudio 弹窗中直接点「一键保存并推送到 GitHub」。".to_string(),
+    );
     lines.push(String::new());
 
     write_if_changed(&base_dir.join("README.md"), lines.join("\n").as_bytes())

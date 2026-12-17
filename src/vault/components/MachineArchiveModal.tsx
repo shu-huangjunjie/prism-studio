@@ -1,6 +1,7 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  Bot,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -10,6 +11,7 @@ import {
   Copy,
   Download,
   ExternalLink,
+  FileCode2,
   FileText,
   Folder,
   FolderOpen,
@@ -18,6 +20,7 @@ import {
   RefreshCw,
   Search,
   ShieldAlert,
+  Sparkles,
   Trash2,
   Upload,
 } from 'lucide-react';
@@ -28,9 +31,17 @@ import type {
   GitArchivePushResult,
   GitArchiveSyncResult,
   GitRepoStatus,
+  MachineArchiveConfig,
   MachineArchiveImportResult,
   MachineArchiveResult,
 } from '../types';
+import {
+  type AgentSetupMode,
+  buildNewMachineAgentPrompt,
+  inferArchiveFolderName,
+  isLikelyPublicPrismStudioRepo,
+  parseArchiveConfigSnippet,
+} from '../utils/archiveAgentPrompt';
 import { Button } from './common/Button';
 import { Modal } from './common/Modal';
 
@@ -44,6 +55,8 @@ interface MachineArchiveModalProps {
 const ARCHIVE_DIR_STORAGE_KEY = 'cv_github_archive_dir';
 const ARCHIVE_REMOTE_STORAGE_KEY = 'cv_github_archive_remote';
 const ARCHIVE_GROUP_MACHINE_KEY = 'cv_github_archive_group_machine';
+const ARCHIVE_MACHINE_NAME_KEY = 'cv_github_archive_machine_name';
+const ARCHIVE_BRANCH_STORAGE_KEY = 'cv_github_archive_branch';
 
 const HARNESS_BADGE: Record<string, { label: string; cls: string }> = {
   codex: {
@@ -90,14 +103,19 @@ export const MachineArchiveModal: React.FC<MachineArchiveModalProps> = ({
   onSyncAndArchiveCompleted,
   onToast,
 }) => {
-  const [tab, setTab] = useState<'export' | 'browse' | 'restore'>('export');
+  const [tab, setTab] = useState<'export' | 'browse' | 'restore' | 'agent-setup'>('export');
   const [targetDir, setTargetDir] = useState<string>(
     () => localStorage.getItem(ARCHIVE_DIR_STORAGE_KEY) || ''
   );
   const [remoteUrl, setRemoteUrl] = useState<string>(
     () => localStorage.getItem(ARCHIVE_REMOTE_STORAGE_KEY) || ''
   );
-  const [machineName, setMachineName] = useState<string>('');
+  const [branch, setBranch] = useState<string>(
+    () => localStorage.getItem(ARCHIVE_BRANCH_STORAGE_KEY) || 'main'
+  );
+  const [machineName, setMachineName] = useState<string>(
+    () => localStorage.getItem(ARCHIVE_MACHINE_NAME_KEY) || ''
+  );
   const [groupByMachineDir, setGroupByMachineDir] = useState<boolean>(() => {
     const saved = localStorage.getItem(ARCHIVE_GROUP_MACHINE_KEY);
     return saved === null ? true : saved === '1';
@@ -105,6 +123,20 @@ export const MachineArchiveModal: React.FC<MachineArchiveModalProps> = ({
   const [format, setFormat] = useState<'both' | 'markdown' | 'json'>('both');
   const [syncBeforeExport, setSyncBeforeExport] = useState<boolean>(true);
   const [includeArchived, setIncludeArchived] = useState<boolean>(true);
+
+  // Disk-backed archive-config.json metadata & Agent setup prompt state
+  const [configPath, setConfigPath] = useState<string>('');
+  const [configExistsOnDisk, setConfigExistsOnDisk] = useState<boolean>(false);
+  const [knownMachines, setKnownMachines] = useState<string[]>([]);
+  const [detectedMachineName, setDetectedMachineName] = useState<string>('');
+  const [agentTargetMachine, setAgentTargetMachine] = useState<string>('');
+  const [agentSuggestedDir, setAgentSuggestedDir] = useState<string>('');
+  const [agentSetupMode, setAgentSetupMode] = useState<AgentSetupMode>('configure_and_push');
+  const [copiedAgentPrompt, setCopiedAgentPrompt] = useState<boolean>(false);
+  const [showImportSnippet, setShowImportSnippet] = useState<boolean>(false);
+  const [importSnippetText, setImportSnippetText] = useState<string>('');
+  const [isReloadingConfig, setIsReloadingConfig] = useState<boolean>(false);
+  const lastDiskConfigSigRef = useRef<string>('');
 
   const [gitStatus, setGitStatus] = useState<GitRepoStatus | null>(null);
   const [isExporting, setIsExporting] = useState(false);
@@ -136,6 +168,71 @@ export const MachineArchiveModal: React.FC<MachineArchiveModalProps> = ({
   const [isRestoring, setIsRestoring] = useState(false);
   const [restoreResult, setRestoreResult] = useState<MachineArchiveImportResult | null>(null);
 
+  const formRef = useRef({
+    targetDir,
+    remoteUrl,
+    branch,
+    machineName,
+    groupByMachineDir,
+    format,
+    syncBeforeExport,
+    includeArchived,
+  });
+  formRef.current = {
+    targetDir,
+    remoteUrl,
+    branch,
+    machineName,
+    groupByMachineDir,
+    format,
+    syncBeforeExport,
+    includeArchived,
+  };
+  const onToastRef = useRef(onToast);
+  onToastRef.current = onToast;
+  const configMutationSeqRef = useRef(0);
+
+  const persistArchiveConfig = useCallback(
+    async (overrides?: Partial<MachineArchiveConfig>) => {
+      configMutationSeqRef.current += 1;
+      const cur = formRef.current;
+      const next: MachineArchiveConfig = {
+        targetDir: (overrides?.targetDir ?? cur.targetDir).trim(),
+        remoteUrl: (overrides?.remoteUrl ?? cur.remoteUrl).trim(),
+        branch: (overrides?.branch ?? cur.branch).trim() || 'main',
+        machineName: (overrides?.machineName ?? cur.machineName).trim(),
+        groupByMachineDir: overrides?.groupByMachineDir ?? cur.groupByMachineDir,
+        format: overrides?.format ?? cur.format,
+        syncBeforeExport: overrides?.syncBeforeExport ?? cur.syncBeforeExport,
+        includeArchived: overrides?.includeArchived ?? cur.includeArchived,
+      };
+      if (next.targetDir) {
+        localStorage.setItem(ARCHIVE_DIR_STORAGE_KEY, next.targetDir);
+      }
+      if (next.remoteUrl) {
+        localStorage.setItem(ARCHIVE_REMOTE_STORAGE_KEY, next.remoteUrl);
+      }
+      if (next.machineName) {
+        localStorage.setItem(ARCHIVE_MACHINE_NAME_KEY, next.machineName);
+      }
+      localStorage.setItem(ARCHIVE_BRANCH_STORAGE_KEY, next.branch);
+      localStorage.setItem(ARCHIVE_GROUP_MACHINE_KEY, next.groupByMachineDir ? '1' : '0');
+      try {
+        const saved = await api.saveMachineArchiveConfig(next);
+        lastDiskConfigSigRef.current = JSON.stringify({
+          ...saved.config,
+          updatedAt: saved.config.updatedAt ?? null,
+        });
+        setConfigPath(saved.configPath);
+        setConfigExistsOnDisk(saved.exists);
+        setKnownMachines(saved.knownMachines ?? []);
+      } catch {
+        // Non-blocking: localStorage still holds settings if disk write fails
+      }
+    },
+    []
+  );
+
   const refreshGitStatus = useCallback(async (dir: string) => {
     const clean = dir.trim();
     if (!clean) {
@@ -145,6 +242,10 @@ export const MachineArchiveModal: React.FC<MachineArchiveModalProps> = ({
     try {
       const status = await api.inspectArchiveGitRepo(clean);
       setGitStatus(status);
+      if (status.branch) {
+        setBranch(status.branch);
+        localStorage.setItem(ARCHIVE_BRANCH_STORAGE_KEY, status.branch);
+      }
       if (status.remote_url) {
         setRemoteUrl((prev) => {
           if (prev.trim()) return prev;
@@ -156,6 +257,102 @@ export const MachineArchiveModal: React.FC<MachineArchiveModalProps> = ({
       setGitStatus(null);
     }
   }, []);
+
+  const loadConfigFromDisk = useCallback(
+    async (opts?: { forceNotify?: boolean; silentFocusSync?: boolean }) => {
+      const seqAtStart = configMutationSeqRef.current;
+      setIsReloadingConfig(true);
+      try {
+        const state = await api.getMachineArchiveConfig();
+        setConfigPath(state.configPath);
+        setConfigExistsOnDisk(state.exists);
+        setKnownMachines(state.knownMachines ?? []);
+        if (state.detectedMachineName) {
+          setDetectedMachineName(state.detectedMachineName);
+        }
+
+        // Skip applying disk snapshot if user modified/saved fields while this read was in flight
+        if (!opts?.forceNotify && configMutationSeqRef.current !== seqAtStart) {
+          return;
+        }
+
+        if (state.exists) {
+          const sig = JSON.stringify({
+            ...state.config,
+            updatedAt: state.config.updatedAt ?? null,
+          });
+          const changedOnDisk = sig !== lastDiskConfigSigRef.current;
+          lastDiskConfigSigRef.current = sig;
+
+          if (changedOnDisk || opts?.forceNotify) {
+            const cfg = state.config;
+            if (cfg.targetDir) {
+              setTargetDir(cfg.targetDir);
+              setBrowseDir(cfg.targetDir);
+              setRestoreDir(cfg.targetDir);
+              localStorage.setItem(ARCHIVE_DIR_STORAGE_KEY, cfg.targetDir);
+            }
+            if (cfg.remoteUrl) {
+              setRemoteUrl(cfg.remoteUrl);
+              localStorage.setItem(ARCHIVE_REMOTE_STORAGE_KEY, cfg.remoteUrl);
+            }
+            if (cfg.branch) {
+              setBranch(cfg.branch);
+              localStorage.setItem(ARCHIVE_BRANCH_STORAGE_KEY, cfg.branch);
+            }
+            const nextMachine = cfg.machineName || state.detectedMachineName || '';
+            if (nextMachine) {
+              setMachineName(nextMachine);
+              localStorage.setItem(ARCHIVE_MACHINE_NAME_KEY, nextMachine);
+            }
+            setGroupByMachineDir(cfg.groupByMachineDir);
+            localStorage.setItem(
+              ARCHIVE_GROUP_MACHINE_KEY,
+              cfg.groupByMachineDir ? '1' : '0'
+            );
+            setFormat(cfg.format);
+            setSyncBeforeExport(cfg.syncBeforeExport);
+            setIncludeArchived(cfg.includeArchived);
+            if (cfg.targetDir) {
+              void refreshGitStatus(cfg.targetDir);
+            }
+            if (opts?.forceNotify) {
+              onToastRef.current('success', '已从 archive-config.json 重新载入最新归档配置');
+            } else if (opts?.silentFocusSync) {
+              onToastRef.current('info', '检测到 archive-config.json 已更新，已自动填入最新配置');
+            }
+          }
+        } else {
+          // Migrate legacy localStorage config to archive-config.json if present
+          const legacyDir = localStorage.getItem(ARCHIVE_DIR_STORAGE_KEY)?.trim() || '';
+          const legacyRemote = localStorage.getItem(ARCHIVE_REMOTE_STORAGE_KEY)?.trim() || '';
+          const legacyMachine = localStorage.getItem(ARCHIVE_MACHINE_NAME_KEY)?.trim() || '';
+          const fallbackName = legacyMachine || state.detectedMachineName || '';
+          setMachineName((prev) => prev || fallbackName);
+          if (legacyDir || legacyRemote) {
+            void persistArchiveConfig({
+              targetDir: legacyDir,
+              remoteUrl: legacyRemote,
+              machineName: fallbackName,
+            });
+          } else if (opts?.forceNotify) {
+            onToastRef.current('info', '磁盘尚未找到 archive-config.json，保存或导出后将自动生成');
+          }
+        }
+      } catch {
+        api
+          .getMachineName()
+          .then((name) => {
+            setDetectedMachineName(name);
+            setMachineName((prev) => prev || name);
+          })
+          .catch(() => {});
+      } finally {
+        setIsReloadingConfig(false);
+      }
+    },
+    [persistArchiveConfig, refreshGitStatus]
+  );
 
   const loadWorkspaces = useCallback(async (dir: string, focusWorkspace?: string) => {
     const clean = dir.trim();
@@ -198,13 +395,19 @@ export const MachineArchiveModal: React.FC<MachineArchiveModalProps> = ({
     setConfirmCleanReset(false);
     setRestoreResult(null);
     setSyncRepoResult(null);
-    api
-      .getMachineName()
-      .then((name) => {
-        setMachineName((prev) => prev || name);
-      })
-      .catch(() => {});
-  }, [isOpen]);
+    setCopiedAgentPrompt(false);
+    void loadConfigFromDisk();
+  }, [isOpen, loadConfigFromDisk]);
+
+  // Auto-reload archive-config.json when window regains focus (e.g. an external Agent just wrote it)
+  useEffect(() => {
+    if (!isOpen) return;
+    const onFocus = () => {
+      void loadConfigFromDisk({ silentFocusSync: true });
+    };
+    window.addEventListener('focus', onFocus);
+    return () => window.removeEventListener('focus', onFocus);
+  }, [isOpen, loadConfigFromDisk]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -232,7 +435,7 @@ export const MachineArchiveModal: React.FC<MachineArchiveModalProps> = ({
         setTargetDir(picked);
         setBrowseDir(picked);
         setRestoreDir(picked);
-        localStorage.setItem(ARCHIVE_DIR_STORAGE_KEY, picked);
+        void persistArchiveConfig({ targetDir: picked });
         void refreshGitStatus(picked);
       }
     } catch (err) {
@@ -272,11 +475,7 @@ export const MachineArchiveModal: React.FC<MachineArchiveModalProps> = ({
       onToast('warning', '请先选择一个保存目录（建议选择你的本地 GitHub 私有仓库文件夹）');
       return null;
     }
-    localStorage.setItem(ARCHIVE_DIR_STORAGE_KEY, dir);
-    localStorage.setItem(ARCHIVE_GROUP_MACHINE_KEY, groupByMachineDir ? '1' : '0');
-    if (remoteUrl.trim()) {
-      localStorage.setItem(ARCHIVE_REMOTE_STORAGE_KEY, remoteUrl.trim());
-    }
+    await persistArchiveConfig({ targetDir: dir });
     if (syncBeforeExport) {
       await api.syncAllHarnesses();
     }
@@ -328,6 +527,13 @@ export const MachineArchiveModal: React.FC<MachineArchiveModalProps> = ({
       onToast('warning', '请先填写 GitHub 私有仓库地址（例如 https://github.com/你的用户名/仓库名.git）');
       return;
     }
+    if (isLikelyPublicPrismStudioRepo(remote)) {
+      onToast(
+        'error',
+        '检测到你填写的是 PrismStudio 软件公开仓库！为防止隐私泄露，请改填你的 Private 私有对话归档仓库地址。'
+      );
+      return;
+    }
     setConfirmCleanReset(false);
     setIsPushing(true);
     setPushResult(null);
@@ -336,17 +542,22 @@ export const MachineArchiveModal: React.FC<MachineArchiveModalProps> = ({
       const res = await performExport(!resetHistory, resetHistory);
       if (!res) return;
       const today = new Date().toISOString().slice(0, 10);
+      const effectiveBranch = gitStatus?.branch || branch.trim() || 'main';
       const pushRes = await api.pushMachineArchiveToGithub({
         target_dir: dir,
         remote_url: remote,
-        branch: gitStatus?.branch || 'main',
+        branch: effectiveBranch,
         commit_message: resetHistory
           ? `backup(${res.machine_name}): clean reset ${res.total_conversations} conversations (${today})`
           : `backup(${res.machine_name}): ${res.total_conversations} conversations (${today})`,
         reset_history: resetHistory,
       });
       setPushResult(pushRes);
-      localStorage.setItem(ARCHIVE_REMOTE_STORAGE_KEY, pushRes.remote_url);
+      void persistArchiveConfig({
+        targetDir: dir,
+        remoteUrl: pushRes.remote_url,
+        branch: pushRes.branch || effectiveBranch,
+      });
       await refreshGitStatus(dir);
       onToast(
         'success',
@@ -410,8 +621,7 @@ export const MachineArchiveModal: React.FC<MachineArchiveModalProps> = ({
       onToast('warning', '请选择本地保存目录（首次克隆请选择空文件夹）');
       return;
     }
-    localStorage.setItem(ARCHIVE_REMOTE_STORAGE_KEY, url);
-    localStorage.setItem(ARCHIVE_DIR_STORAGE_KEY, dir);
+    void persistArchiveConfig({ remoteUrl: url, targetDir: dir });
     setIsCloning(true);
     setSyncRepoResult(null);
     try {
@@ -509,7 +719,139 @@ export const MachineArchiveModal: React.FC<MachineArchiveModalProps> = ({
     setTab('browse');
   };
 
-  const webRepoUrl = toWebRepoUrl(remoteUrl || gitStatus?.remote_url || '');
+  const effectiveRemoteUrl = (remoteUrl.trim() || gitStatus?.remote_url?.trim() || '').trim();
+  const effectiveBranch = (gitStatus?.branch || branch.trim() || 'main').trim() || 'main';
+  const isPublicRepoWarning = isLikelyPublicPrismStudioRepo(effectiveRemoteUrl);
+
+  const allKnownMachines = useMemo(() => {
+    const set = new Set<string>();
+    for (const m of knownMachines) {
+      if (m.trim()) set.add(m.trim());
+    }
+    for (const m of browseData?.machines ?? []) {
+      if (m.trim()) set.add(m.trim());
+    }
+    if (machineName.trim()) set.add(machineName.trim());
+    return Array.from(set);
+  }, [browseData?.machines, knownMachines, machineName]);
+
+  const defaultSuggestedDirForNewPc = useMemo(() => {
+    const folderName = inferArchiveFolderName(targetDir, effectiveRemoteUrl);
+    return `D:\\${folderName}`;
+  }, [effectiveRemoteUrl, targetDir]);
+
+  const generatedAgentPrompt = useMemo(
+    () =>
+      buildNewMachineAgentPrompt({
+        remoteUrl: effectiveRemoteUrl,
+        branch: effectiveBranch,
+        suggestedLocalDir: agentSuggestedDir.trim() || defaultSuggestedDirForNewPc,
+        targetMachineName: agentTargetMachine.trim(),
+        sourceMachineName: machineName.trim() || detectedMachineName,
+        knownMachines: allKnownMachines,
+        groupByMachineDir,
+        format,
+        syncBeforeExport,
+        includeArchived,
+        mode: agentSetupMode,
+      }),
+    [
+      agentSetupMode,
+      agentSuggestedDir,
+      agentTargetMachine,
+      allKnownMachines,
+      defaultSuggestedDirForNewPc,
+      detectedMachineName,
+      effectiveBranch,
+      effectiveRemoteUrl,
+      format,
+      groupByMachineDir,
+      includeArchived,
+      machineName,
+      syncBeforeExport,
+    ]
+  );
+
+  const handleCopyAgentPrompt = async () => {
+    if (!effectiveRemoteUrl) {
+      onToast(
+        'warning',
+        '请先填写你的 GitHub 私有仓库地址，再复制新电脑 Agent 配置提示词'
+      );
+      setTab('agent-setup');
+      return;
+    }
+    if (isPublicRepoWarning) {
+      onToast(
+        'error',
+        '当前地址是 PrismStudio 公开软件仓库，请先改成你的 Private 私有归档仓库再复制提示词'
+      );
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(generatedAgentPrompt);
+      setCopiedAgentPrompt(true);
+      setTimeout(() => setCopiedAgentPrompt(false), 2600);
+      onToast(
+        'success',
+        '已复制「新电脑 Agent 配置提示词」，直接发给另一台电脑的 Antigravity / Codex / Claude 即可一键配好'
+      );
+    } catch (err) {
+      onToast('error', `复制提示词失败：${errorMessage(err)}`);
+    }
+  };
+
+  const handleApplyImportSnippet = async () => {
+    const parsed = parseArchiveConfigSnippet(importSnippetText);
+    if (!parsed) {
+      onToast(
+        'warning',
+        '未识别到有效配置，请粘贴 archive-config.json、GitHub 私有仓库地址或完整提示词'
+      );
+      return;
+    }
+    if (parsed.remoteUrl && isLikelyPublicPrismStudioRepo(parsed.remoteUrl)) {
+      onToast('error', '导入内容指向 PrismStudio 公开仓库，已拦截以防误推私密对话');
+      return;
+    }
+    if (parsed.targetDir) {
+      setTargetDir(parsed.targetDir);
+      setBrowseDir(parsed.targetDir);
+      setRestoreDir(parsed.targetDir);
+    }
+    if (parsed.remoteUrl) {
+      setRemoteUrl(parsed.remoteUrl);
+    }
+    if (parsed.branch) {
+      setBranch(parsed.branch);
+    }
+    if (parsed.machineName) {
+      setMachineName(parsed.machineName);
+    }
+    if (typeof parsed.groupByMachineDir === 'boolean') {
+      setGroupByMachineDir(parsed.groupByMachineDir);
+    }
+    if (parsed.format) {
+      setFormat(parsed.format);
+    }
+    if (typeof parsed.syncBeforeExport === 'boolean') {
+      setSyncBeforeExport(parsed.syncBeforeExport);
+    }
+    if (typeof parsed.includeArchived === 'boolean') {
+      setIncludeArchived(parsed.includeArchived);
+    }
+
+    await persistArchiveConfig(parsed);
+    if (parsed.targetDir) {
+      void refreshGitStatus(parsed.targetDir);
+    }
+    setImportSnippetText('');
+    setShowImportSnippet(false);
+    setTab('export');
+    onToast('success', '已识别并保存归档配置到 archive-config.json，所有栏位已自动填好');
+  };
+
+  const webRepoUrl = toWebRepoUrl(effectiveRemoteUrl);
   const busy = isExporting || isPushing || isCloning || isRestoring;
 
   return (
@@ -559,6 +901,18 @@ export const MachineArchiveModal: React.FC<MachineArchiveModalProps> = ({
             <Upload size={13} />
             从归档目录恢复导入（换机还原）
           </button>
+          <button
+            type="button"
+            onClick={() => setTab('agent-setup')}
+            className={`px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-colors ${
+              tab === 'agent-setup'
+                ? 'bg-white dark:bg-slate-700 text-blue-600 dark:text-sky-300 shadow-xs'
+                : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+            }`}
+          >
+            <Sparkles size={13} />
+            新电脑 Agent 配置
+          </button>
         </div>
 
         {tab === 'export' ? (
@@ -573,7 +927,12 @@ export const MachineArchiveModal: React.FC<MachineArchiveModalProps> = ({
                   type="text"
                   value={targetDir}
                   onChange={(e) => setTargetDir(e.target.value)}
-                  onBlur={() => void refreshGitStatus(targetDir)}
+                  onBlur={() => {
+                    void refreshGitStatus(targetDir);
+                    if (targetDir.trim()) {
+                      void persistArchiveConfig({ targetDir });
+                    }
+                  }}
                   placeholder="例如：D:\huangjunjie\my-ai-conversations"
                   className="flex-1 px-3 py-2 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900/80 text-slate-800 dark:text-slate-100 outline-none focus:border-blue-500"
                 />
@@ -623,6 +982,11 @@ export const MachineArchiveModal: React.FC<MachineArchiveModalProps> = ({
                     setRemoteUrl(e.target.value);
                     localStorage.setItem(ARCHIVE_REMOTE_STORAGE_KEY, e.target.value.trim());
                   }}
+                  onBlur={() => {
+                    if (remoteUrl.trim()) {
+                      void persistArchiveConfig({ remoteUrl });
+                    }
+                  }}
                   placeholder="https://github.com/你的用户名/ai-conversations-backup.git"
                   className="flex-1 px-3 py-2 text-xs font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900/80 text-slate-800 dark:text-slate-100 outline-none focus:border-blue-500"
                 />
@@ -636,6 +1000,14 @@ export const MachineArchiveModal: React.FC<MachineArchiveModalProps> = ({
                   </Button>
                 )}
               </div>
+              {isPublicRepoWarning && (
+                <div className="flex items-start gap-1.5 rounded-lg border border-rose-300 dark:border-rose-700/70 bg-rose-50/90 dark:bg-rose-950/40 px-2.5 py-2 text-[11.5px] text-rose-700 dark:text-rose-200">
+                  <AlertTriangle size={14} className="shrink-0 mt-0.5" />
+                  <span>
+                    注意：这是 <b>PrismStudio 软件本身的公开仓库</b>！为避免私密对话泄露，请改填你的 Private 私有备份仓库（例如 <code className="font-mono">ai-conversations-backup.git</code>）。
+                  </span>
+                </div>
+              )}
             </div>
 
             {/* Machine Name & Format */}
@@ -647,7 +1019,15 @@ export const MachineArchiveModal: React.FC<MachineArchiveModalProps> = ({
                 <input
                   type="text"
                   value={machineName}
-                  onChange={(e) => setMachineName(e.target.value)}
+                  onChange={(e) => {
+                    setMachineName(e.target.value);
+                    localStorage.setItem(ARCHIVE_MACHINE_NAME_KEY, e.target.value.trim());
+                  }}
+                  onBlur={() => {
+                    if (machineName.trim()) {
+                      void persistArchiveConfig({ machineName });
+                    }
+                  }}
                   placeholder="例如：LEIZUOSHENG-RTX"
                   className="w-full px-3 py-2 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900/80 text-slate-800 dark:text-slate-100 outline-none focus:border-blue-500"
                 />
@@ -658,9 +1038,11 @@ export const MachineArchiveModal: React.FC<MachineArchiveModalProps> = ({
                 </label>
                 <select
                   value={format}
-                  onChange={(e) =>
-                    setFormat(e.target.value as 'both' | 'markdown' | 'json')
-                  }
+                  onChange={(e) => {
+                    const nextFmt = e.target.value as 'both' | 'markdown' | 'json';
+                    setFormat(nextFmt);
+                    void persistArchiveConfig({ format: nextFmt });
+                  }}
                   className="w-full px-3 py-2 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900/80 text-slate-800 dark:text-slate-100 outline-none focus:border-blue-500"
                 >
                   <option value="both">
@@ -678,7 +1060,10 @@ export const MachineArchiveModal: React.FC<MachineArchiveModalProps> = ({
                 <input
                   type="checkbox"
                   checked={syncBeforeExport}
-                  onChange={(e) => setSyncBeforeExport(e.target.checked)}
+                  onChange={(e) => {
+                    setSyncBeforeExport(e.target.checked);
+                    void persistArchiveConfig({ syncBeforeExport: e.target.checked });
+                  }}
                   className="rounded border-slate-300 text-blue-600 focus:ring-blue-500"
                 />
                 <span>
@@ -689,7 +1074,10 @@ export const MachineArchiveModal: React.FC<MachineArchiveModalProps> = ({
                 <input
                   type="checkbox"
                   checked={includeArchived}
-                  onChange={(e) => setIncludeArchived(e.target.checked)}
+                  onChange={(e) => {
+                    setIncludeArchived(e.target.checked);
+                    void persistArchiveConfig({ includeArchived: e.target.checked });
+                  }}
                   className="rounded border-slate-300 text-blue-600 focus:ring-blue-500"
                 />
                 <span>包含已归档的历史会话</span>
@@ -698,7 +1086,10 @@ export const MachineArchiveModal: React.FC<MachineArchiveModalProps> = ({
                 <input
                   type="checkbox"
                   checked={groupByMachineDir}
-                  onChange={(e) => setGroupByMachineDir(e.target.checked)}
+                  onChange={(e) => {
+                    setGroupByMachineDir(e.target.checked);
+                    void persistArchiveConfig({ groupByMachineDir: e.target.checked });
+                  }}
                   className="rounded border-slate-300 text-blue-600 focus:ring-blue-500"
                 />
                 <span>
@@ -724,16 +1115,31 @@ export const MachineArchiveModal: React.FC<MachineArchiveModalProps> = ({
 
             {/* Action Buttons */}
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <Button
-                variant="danger"
-                size="sm"
-                icon={<Trash2 size={13} />}
-                disabled={busy}
-                onClick={() => setConfirmCleanReset((v) => !v)}
-                title="清空本地旧归档并重置远端提交历史，仅保留本次全新导出的干净目录"
-              >
-                清空旧数据并全新重推
-              </Button>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <Button
+                  variant="danger"
+                  size="sm"
+                  icon={<Trash2 size={13} />}
+                  disabled={busy}
+                  onClick={() => setConfirmCleanReset((v) => !v)}
+                  title="清空本地旧归档并重置远端提交历史，仅保留本次全新导出的干净目录"
+                >
+                  清空旧数据并全新重推
+                </Button>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  icon={copiedAgentPrompt ? <Check size={13} /> : <Sparkles size={13} />}
+                  onClick={() =>
+                    effectiveRemoteUrl
+                      ? void handleCopyAgentPrompt()
+                      : setTab('agent-setup')
+                  }
+                  title="一键复制给另一台电脑的 Antigravity / Codex / Claude Agent，自动完成克隆、写配置与首次备份"
+                >
+                  {copiedAgentPrompt ? '已复制新电脑提示词' : '复制新电脑 Agent 提示词'}
+                </Button>
+              </div>
               <div className="flex flex-wrap items-center gap-2">
                 <Button
                   variant="secondary"
@@ -912,6 +1318,14 @@ export const MachineArchiveModal: React.FC<MachineArchiveModalProps> = ({
                       去 GitHub 查看
                     </Button>
                   )}
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    icon={<Bot size={13} />}
+                    onClick={() => setTab('agent-setup')}
+                  >
+                    生成新电脑 Agent 提示词
+                  </Button>
                 </div>
               </div>
             )}
@@ -1161,7 +1575,7 @@ export const MachineArchiveModal: React.FC<MachineArchiveModalProps> = ({
               </div>
             )}
           </div>
-        ) : (
+        ) : tab === 'restore' ? (
           <div className="space-y-4">
             {/* Step A: Clone / Pull from GitHub */}
             <div className="rounded-xl border border-slate-200/85 dark:border-slate-700/80 bg-slate-50/70 dark:bg-slate-900/40 p-3.5 space-y-3">
@@ -1280,6 +1694,249 @@ export const MachineArchiveModal: React.FC<MachineArchiveModalProps> = ({
                 )}
               </div>
             )}
+          </div>
+        ) : null}
+
+        {tab === 'agent-setup' && (
+          <div className="space-y-3.5">
+            {/* Explanation Banner */}
+            <div className="rounded-xl border border-blue-200/80 dark:border-blue-800/60 bg-blue-50/75 dark:bg-blue-950/30 p-3 text-xs text-blue-900 dark:text-blue-100 flex items-start gap-2.5">
+              <Bot size={16} className="shrink-0 mt-0.5 text-blue-600 dark:text-sky-400" />
+              <div className="space-y-1 leading-relaxed">
+                <div className="font-semibold">
+                  一段提示词，让另一台电脑的 AI Agent 自动配好 PrismStudio 归档
+                </div>
+                <div className="text-blue-800/90 dark:text-blue-200/90">
+                  提示词已内置你的<b>私有仓库地址、分支与已有机器防重名列表</b>。粘贴给新电脑的 Antigravity / Codex / Claude Code 后，Agent 会自动克隆仓库、写入{' '}
+                  <code className="px-1 rounded bg-blue-100/80 dark:bg-blue-900/60 font-mono">
+                    archive-config.json
+                  </code>
+                  （打开软件即自动填好全部栏位）并调用原生命令完成首次备份。
+                </div>
+              </div>
+            </div>
+
+            {/* Private Repo Input if missing */}
+            {(!effectiveRemoteUrl || isPublicRepoWarning) && (
+              <div className="space-y-1.5 rounded-xl border border-amber-200 dark:border-amber-800/60 bg-amber-50/75 dark:bg-amber-950/30 p-3 text-xs">
+                <label className="font-semibold text-amber-900 dark:text-amber-100 block">
+                  请先填写你的 GitHub 私有对话归档仓库地址
+                </label>
+                <input
+                  type="text"
+                  value={remoteUrl}
+                  onChange={(e) => {
+                    setRemoteUrl(e.target.value);
+                    localStorage.setItem(ARCHIVE_REMOTE_STORAGE_KEY, e.target.value.trim());
+                  }}
+                  onBlur={() => {
+                    if (remoteUrl.trim()) {
+                      void persistArchiveConfig({ remoteUrl });
+                    }
+                  }}
+                  placeholder="https://github.com/你的用户名/私有归档仓库.git"
+                  className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-amber-300 dark:border-amber-700 bg-white dark:bg-slate-900/80 text-slate-800 dark:text-slate-100 outline-none focus:border-blue-500"
+                />
+                {isPublicRepoWarning && (
+                  <p className="text-rose-700 dark:text-rose-300 font-medium">
+                    当前地址指向 PrismStudio 软件公开仓库，请改为你的 Private 私有备份仓库！
+                  </p>
+                )}
+              </div>
+            )}
+
+            {/* Quick Customization Controls */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className="space-y-1.5">
+                <label className="text-xs font-semibold text-slate-700 dark:text-slate-200 block">
+                  目标新电脑标识名称（可选）
+                </label>
+                <input
+                  type="text"
+                  value={agentTargetMachine}
+                  onChange={(e) => setAgentTargetMachine(e.target.value)}
+                  placeholder="留空由 Agent 自动避重命名，例如：4060TI / Lab-PC"
+                  className="w-full px-3 py-2 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900/80 text-slate-800 dark:text-slate-100 outline-none focus:border-blue-500"
+                />
+              </div>
+              <div className="space-y-1.5">
+                <label className="text-xs font-semibold text-slate-700 dark:text-slate-200 block">
+                  新电脑建议保存路径（可选）
+                </label>
+                <input
+                  type="text"
+                  value={agentSuggestedDir}
+                  onChange={(e) => setAgentSuggestedDir(e.target.value)}
+                  placeholder={defaultSuggestedDirForNewPc}
+                  className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900/80 text-slate-800 dark:text-slate-100 outline-none focus:border-blue-500"
+                />
+              </div>
+            </div>
+
+            {/* Agent Mode Selector */}
+            <div className="space-y-1.5">
+              <div className="text-xs font-semibold text-slate-700 dark:text-slate-200">
+                期望 Agent 在新电脑执行的操作
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                {(
+                  [
+                    {
+                      id: 'configure_and_push' as const,
+                      title: '配置并立即首次上传',
+                      desc: '推荐：克隆 + 写配置 + 原生推送',
+                    },
+                    {
+                      id: 'configure_only' as const,
+                      title: '仅配好环境与配置',
+                      desc: '随后在软件里手动点一键推送',
+                    },
+                    {
+                      id: 'clone_and_restore' as const,
+                      title: '克隆并换机还原 / 接力',
+                      desc: '拉取其他机器的历史对话来续写',
+                    },
+                  ] as const
+                ).map((item) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => setAgentSetupMode(item.id)}
+                    className={`text-left px-3 py-2 rounded-xl border transition-colors ${
+                      agentSetupMode === item.id
+                        ? 'border-blue-500 bg-blue-50/80 dark:bg-blue-500/15 text-blue-700 dark:text-sky-300'
+                        : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900/60 text-slate-700 dark:text-slate-200 hover:border-blue-300'
+                    }`}
+                  >
+                    <div className="text-xs font-semibold">{item.title}</div>
+                    <div className="text-[11px] opacity-75 mt-0.5">{item.desc}</div>
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* Context Summary Chips */}
+            <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-600 dark:text-slate-300">
+              <span className="px-2 py-0.5 rounded-full bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 font-mono">
+                分支: {effectiveBranch}
+              </span>
+              {allKnownMachines.length > 0 && (
+                <span className="px-2 py-0.5 rounded-full bg-indigo-50 dark:bg-indigo-500/15 border border-indigo-200 dark:border-indigo-500/30 text-indigo-700 dark:text-indigo-300">
+                  已防重名机器：{allKnownMachines.join(' · ')}
+                </span>
+              )}
+            </div>
+
+            {/* Prompt Preview & One-Click Copy */}
+            <div className="space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-slate-700 dark:text-slate-200">
+                  生成的 Agent 配置提示词（可直接粘贴发给任意 AI Agent）
+                </span>
+                <Button
+                  variant="primary"
+                  size="sm"
+                  icon={copiedAgentPrompt ? <Check size={13} /> : <Copy size={13} />}
+                  onClick={() => void handleCopyAgentPrompt()}
+                >
+                  {copiedAgentPrompt ? '已复制提示词' : '一键复制 Agent 配置提示词'}
+                </Button>
+              </div>
+              <textarea
+                readOnly
+                rows={10}
+                value={generatedAgentPrompt}
+                aria-label="新电脑 Agent 配置提示词"
+                className="w-full px-3 py-2.5 text-[11.5px] leading-relaxed font-mono rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/90 dark:bg-slate-950/70 text-slate-700 dark:text-slate-200 outline-none focus:border-blue-500 resize-y"
+              />
+            </div>
+
+            {/* Local Config File Status + Paste Quick-Import (for the NEW machine) */}
+            <div className="rounded-xl border border-slate-200/85 dark:border-slate-700/80 bg-slate-50/70 dark:bg-slate-900/40 p-3 space-y-2.5 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="min-w-0 flex-1 space-y-0.5">
+                  <div className="font-semibold text-slate-700 dark:text-slate-200 flex items-center gap-1.5">
+                    <FileCode2 size={13} className="text-blue-600 dark:text-sky-400 shrink-0" />
+                    <span>本机归档配置文件（Agent 可直接读写）</span>
+                    <span
+                      className={`text-[10.5px] px-1.5 py-0.5 rounded-full font-normal ${
+                        configExistsOnDisk
+                          ? 'bg-emerald-50 text-emerald-700 border border-emerald-200 dark:bg-emerald-500/15 dark:text-emerald-300 dark:border-emerald-500/30'
+                          : 'bg-slate-200/80 text-slate-600 dark:bg-slate-800 dark:text-slate-300'
+                      }`}
+                    >
+                      {configExistsOnDisk ? '已同步磁盘' : '待生成'}
+                    </span>
+                  </div>
+                  {configPath && (
+                    <div
+                      className="text-[11px] font-mono text-slate-500 dark:text-slate-400 truncate"
+                      title={configPath}
+                    >
+                      {configPath}
+                    </div>
+                  )}
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    icon={
+                      <RefreshCw
+                        size={12}
+                        className={isReloadingConfig ? 'animate-spin' : ''}
+                      />
+                    }
+                    onClick={() => void loadConfigFromDisk({ forceNotify: true })}
+                  >
+                    重新读取配置
+                  </Button>
+                  {configPath && (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      icon={<FolderOpen size={12} />}
+                      onClick={() => void api.openFolder(configPath)}
+                      title="在资源管理器中定位 archive-config.json"
+                    >
+                      打开目录
+                    </Button>
+                  )}
+                </div>
+              </div>
+
+              <div className="pt-2 border-t border-slate-200/70 dark:border-slate-700/60">
+                <button
+                  type="button"
+                  onClick={() => setShowImportSnippet((v) => !v)}
+                  className="text-[11.5px] font-medium text-blue-600 dark:text-sky-400 hover:underline flex items-center gap-1"
+                >
+                  {showImportSnippet ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                  不用 Agent？点此粘贴 JSON / 提示词直接填入本机配置
+                </button>
+                {showImportSnippet && (
+                  <div className="mt-2 space-y-2">
+                    <textarea
+                      rows={4}
+                      value={importSnippetText}
+                      onChange={(e) => setImportSnippetText(e.target.value)}
+                      placeholder="粘贴另一台电脑复制的提示词、archive-config.json 或 GitHub 私有仓库地址…"
+                      className="w-full px-2.5 py-2 text-[11.5px] font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-100 outline-none focus:border-blue-500"
+                    />
+                    <div className="flex justify-end">
+                      <Button
+                        variant="accent"
+                        size="sm"
+                        icon={<Check size={12} />}
+                        onClick={() => void handleApplyImportSnippet()}
+                      >
+                        识别并自动填入
+                      </Button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
           </div>
         )}
 

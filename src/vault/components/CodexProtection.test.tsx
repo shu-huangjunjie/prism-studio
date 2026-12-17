@@ -222,5 +222,70 @@ describe('Codex crash-resilience UI', () => {
     await waitFor(() => {
       expect(screen.getByText(/扫描 4 个 JSON 文件，新增 2 个会话/)).toBeTruthy();
     });
+
+    // Switch to New-Machine Agent Setup tab, customize target machine name, and copy prompt
+    fireEvent.click(screen.getByRole('button', { name: /新电脑 Agent 配置/i }));
+    const targetMachineInput = screen.getByPlaceholderText(/留空由 Agent 自动避重命名/i);
+    fireEvent.change(targetMachineInput, { target: { value: '4060TI' } });
+    fireEvent.click(screen.getByRole('button', { name: /一键复制 Agent 配置提示词/i }));
+    await waitFor(() => {
+      expect(writeText).toHaveBeenLastCalledWith(
+        expect.stringContaining('https://github.com/shu-huangjunjie/ai-conversations-backup.git')
+      );
+      expect(writeText).toHaveBeenLastCalledWith(expect.stringContaining('archive-config.json'));
+      expect(writeText).toHaveBeenLastCalledWith(expect.stringContaining('4060TI'));
+    });
+  });
+
+  it('MachineArchiveModal blocks pushing to the public prism-studio software repo and supports pasting config snippets', async () => {
+    localStorage.clear();
+    const onToast = vi.fn();
+    render(
+      <I18nProvider>
+        <MachineArchiveModal
+          isOpen={true}
+          onClose={vi.fn()}
+          onSyncAndArchiveCompleted={vi.fn(async () => {})}
+          onToast={onToast}
+        />
+      </I18nProvider>
+    );
+
+    const dirInput = screen.getByPlaceholderText(/my-ai-conversations/i);
+    fireEvent.change(dirInput, { target: { value: 'D:\\huangjunjie\\ai-conversations-backup' } });
+    const remoteInput = screen.getByPlaceholderText(/ai-conversations-backup\.git/i);
+    fireEvent.change(remoteInput, {
+      target: { value: 'https://github.com/shu-huangjunjie/prism-studio' },
+    });
+
+    expect(screen.getByText(/PrismStudio 软件本身的公开仓库/)).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: /一键保存并推送到 GitHub/i }));
+    expect(onToast).toHaveBeenCalledWith(
+      'error',
+      expect.stringContaining('PrismStudio 软件公开仓库')
+    );
+
+    // Quick-import JSON snippet in Agent Setup tab fills fields and switches back to Export tab
+    fireEvent.click(screen.getByRole('button', { name: /新电脑 Agent 配置/i }));
+    fireEvent.click(screen.getByText(/粘贴 JSON \/ 提示词直接填入本机配置/i));
+    const pasteBox = screen.getByPlaceholderText(/粘贴另一台电脑复制的提示词/i);
+    fireEvent.change(pasteBox, {
+      target: {
+        value: JSON.stringify({
+          targetDir: 'E:\\backup\\ai-conversations-backup',
+          remoteUrl: 'https://github.com/shu-huangjunjie/ai-conversations-backup.git',
+          machineName: '4060TI',
+        }),
+      },
+    });
+    fireEvent.click(screen.getByRole('button', { name: /识别并自动填入/i }));
+    await waitFor(() => {
+      expect(
+        (screen.getByPlaceholderText(/my-ai-conversations/i) as HTMLInputElement).value
+      ).toBe('E:\\backup\\ai-conversations-backup');
+      expect(
+        (screen.getByPlaceholderText(/LEIZUOSHENG-RTX/i) as HTMLInputElement).value
+      ).toBe('4060TI');
+    });
   });
 });

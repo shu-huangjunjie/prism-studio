@@ -45,6 +45,8 @@ import {
   HandoffResult,
   ImportPreview,
   ImportResult,
+  MachineArchiveConfig,
+  MachineArchiveConfigState,
   MachineArchiveImportResult,
   MachineArchiveOptions,
   MachineArchiveResult,
@@ -293,6 +295,12 @@ export const api = {
 
   getMachineName: () =>
     invokeTauri<string>('get_machine_name'),
+
+  getMachineArchiveConfig: () =>
+    invokeTauri<MachineArchiveConfigState>('get_machine_archive_config'),
+
+  saveMachineArchiveConfig: (config: MachineArchiveConfig) =>
+    invokeTauri<MachineArchiveConfigState>('save_machine_archive_config', { config }),
 
   exportMachineArchive: (options: MachineArchiveOptions) =>
     invokeTauri<MachineArchiveResult>('export_machine_archive', { options }),
@@ -1524,6 +1532,49 @@ async function mockInvoke<T>(cmd: string, args?: Record<string, unknown>): Promi
     }
     case 'get_machine_name':
       return 'DEMO-WORKSTATION' as unknown as T;
+    case 'get_machine_archive_config':
+      return {
+        config: mockMachineArchiveConfig ?? {
+          targetDir: '',
+          remoteUrl: '',
+          branch: 'main',
+          machineName: '',
+          groupByMachineDir: true,
+          format: 'both',
+          syncBeforeExport: true,
+          includeArchived: true,
+          updatedAt: null,
+        },
+        configPath: 'C:\\Users\\Demo\\AppData\\Local\\PrismStudio\\data\\archive-config.json',
+        exists: mockMachineArchiveConfig !== null,
+        detectedMachineName: 'DEMO-WORKSTATION',
+        exePath: 'C:\\Users\\Demo\\AppData\\Local\\PrismStudio\\prism-studio.exe',
+        knownMachines: mockMachineArchiveConfig?.targetDir
+          ? ['DEMO-WORKSTATION', '4060TI']
+          : [],
+      } as unknown as T;
+    case 'save_machine_archive_config': {
+      const incoming = (args?.config as Partial<MachineArchiveConfig> | undefined) ?? {};
+      mockMachineArchiveConfig = {
+        targetDir: String(incoming.targetDir ?? ''),
+        remoteUrl: String(incoming.remoteUrl ?? ''),
+        branch: String(incoming.branch || 'main'),
+        machineName: String(incoming.machineName ?? ''),
+        groupByMachineDir: incoming.groupByMachineDir ?? true,
+        format: (incoming.format as 'both' | 'markdown' | 'json') || 'both',
+        syncBeforeExport: incoming.syncBeforeExport ?? true,
+        includeArchived: incoming.includeArchived ?? true,
+        updatedAt: new Date().toISOString(),
+      };
+      return {
+        config: mockMachineArchiveConfig,
+        configPath: 'C:\\Users\\Demo\\AppData\\Local\\PrismStudio\\data\\archive-config.json',
+        exists: true,
+        detectedMachineName: 'DEMO-WORKSTATION',
+        exePath: 'C:\\Users\\Demo\\AppData\\Local\\PrismStudio\\prism-studio.exe',
+        knownMachines: ['DEMO-WORKSTATION', '4060TI'],
+      } as unknown as T;
+    }
     case 'export_machine_archive': {
       const opts = (args?.options as MachineArchiveOptions | undefined) ?? {
         target_dir: 'D:\\ai-conversations-backup',
@@ -1815,6 +1866,7 @@ async function mockInvoke<T>(cmd: string, args?: Record<string, unknown>): Promi
 }
 
 let mockQuickLaunchState: QuickLaunchTool[] | null = null;
+let mockMachineArchiveConfig: MachineArchiveConfig | null = null;
 
 function getMockQuickLaunchTools(): QuickLaunchTool[] {
   if (!mockQuickLaunchState) {

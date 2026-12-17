@@ -311,4 +311,98 @@ describe('Sidebar Shift/Ctrl multi-select and path copying', () => {
 
     flattenSpy.mockRestore();
   });
+
+  it('previews adjacent image nodes on ArrowDown/ArrowUp in the focused file tree without breaking Shift+Arrow multi-select', () => {
+    const imgTree: FileTreeNode = {
+      name: 'figs',
+      path: 'D:\\figs',
+      slashPath: 'D:/figs',
+      kind: 'folder',
+      sizeBytes: 0,
+      children: [
+        {
+          name: 'fig1.png',
+          path: 'D:\\figs\\fig1.png',
+          slashPath: 'D:/figs/fig1.png',
+          kind: 'image',
+          sizeBytes: 1000,
+          children: [],
+        },
+        {
+          name: 'fig2.png',
+          path: 'D:\\figs\\fig2.png',
+          slashPath: 'D:/figs/fig2.png',
+          kind: 'image',
+          sizeBytes: 2000,
+          children: [],
+        },
+        {
+          name: 'fig3.png',
+          path: 'D:\\figs\\fig3.png',
+          slashPath: 'D:/figs/fig3.png',
+          kind: 'image',
+          sizeBytes: 3000,
+          children: [],
+        },
+      ],
+    };
+
+    const onOpenNode = vi.fn();
+    const onPreviewImageNode = vi.fn();
+
+    const { container } = render(
+      <Sidebar
+        workspaceTrees={[imgTree]}
+        activeRootPath={imgTree.path}
+        activePath={'D:\\figs\\fig1.png'}
+        mode="explorer"
+        onChangeMode={vi.fn()}
+        onOpenNode={onOpenNode}
+        onPreviewImageNode={onPreviewImageNode}
+        onOpenSearchHit={vi.fn()}
+        onOpenAiSessionNote={vi.fn()}
+        onItemCreated={vi.fn()}
+        onItemRenamedOrDeleted={vi.fn()}
+        onRefreshWorkspace={vi.fn()}
+        onSwitchWorkspace={vi.fn()}
+        onAddParallelFolder={vi.fn()}
+        onAppendWorkspacePath={vi.fn()}
+        onOpenWorkspaceInNewSession={vi.fn()}
+        onOpenNewWorkspaceDialog={vi.fn()}
+        onRemoveRootFolder={vi.fn()}
+        onOpenRecentFile={vi.fn()}
+        bookmarks={[]}
+        onToggleBookmark={vi.fn()}
+        recentWorkspaces={[]}
+        recentFiles={[]}
+      />
+    );
+
+    const tree = container.querySelector('[data-sidebar-tree="true"]') as HTMLElement;
+    expect(tree).toBeTruthy();
+    tree.focus();
+
+    fireEvent.keyDown(tree, { key: 'ArrowDown' });
+    expect(onPreviewImageNode).toHaveBeenCalledTimes(1);
+    expect(onPreviewImageNode).toHaveBeenLastCalledWith(
+      expect.objectContaining({ name: 'fig2.png' })
+    );
+
+    fireEvent.keyDown(tree, { key: 'ArrowDown' });
+    expect(onPreviewImageNode).toHaveBeenCalledTimes(2);
+    expect(onPreviewImageNode).toHaveBeenLastCalledWith(
+      expect.objectContaining({ name: 'fig3.png' })
+    );
+
+    fireEvent.keyDown(tree, { key: 'ArrowUp' });
+    expect(onPreviewImageNode).toHaveBeenCalledTimes(3);
+    expect(onPreviewImageNode).toHaveBeenLastCalledWith(
+      expect.objectContaining({ name: 'fig2.png' })
+    );
+
+    // Shift+ArrowDown must extend multi-select rather than switching preview
+    fireEvent.keyDown(tree, { key: 'ArrowDown', shiftKey: true });
+    expect(onPreviewImageNode).toHaveBeenCalledTimes(3);
+    expect(screen.getByText('已多选 2 项')).toBeTruthy();
+  });
 });

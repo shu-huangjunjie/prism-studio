@@ -63,6 +63,7 @@ interface SidebarProps {
   mode: SidebarTabMode;
   onChangeMode: (mode: SidebarTabMode) => void;
   onOpenNode: (node: FileTreeNode, inSplitPane?: boolean) => void;
+  onPreviewImageNode?: (node: FileTreeNode) => void;
   onOpenSearchHit: (hit: WorkspaceSearchHit) => void;
   onOpenAiSessionNote: (
     payload: AiSessionMarkdownPayload,
@@ -263,6 +264,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   mode,
   onChangeMode,
   onOpenNode,
+  onPreviewImageNode,
   onOpenSearchHit,
   onOpenAiSessionNote,
   onOpenInVault,
@@ -455,6 +457,27 @@ export const Sidebar: React.FC<SidebarProps> = ({
       return next.length === prev.length ? prev : next;
     });
   }, [mountedRootPaths]);
+
+  // Keep single-item tree cursor synced when activePath switches externally (e.g. image ↑/↓/←/→ navigation)
+  useEffect(() => {
+    if (!activePath) return;
+    setSelectedPaths((prev) => {
+      if (prev.length > 1) return prev;
+      if (prev.length === 1 && pathsEqual(prev[0], activePath)) return prev;
+      return [activePath];
+    });
+    setSelectionAnchor((prev) =>
+      prev && pathsEqual(prev, activePath) ? prev : activePath
+    );
+    if (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') {
+      const el = treeScrollRef.current?.querySelector<HTMLElement>(
+        `[data-tree-path="${CSS.escape(activePath)}"]`
+      );
+      if (typeof el?.scrollIntoView === 'function') {
+        el.scrollIntoView({ block: 'nearest' });
+      }
+    }
+  }, [activePath]);
 
   useEffect(() => {
     return () => {
@@ -731,6 +754,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
       visiblePathOrder.length > 0
     ) {
       e.preventDefault();
+      e.stopPropagation();
       const curPath =
         selectedPaths.length > 0
           ? selectedPaths[selectedPaths.length - 1]
@@ -759,11 +783,21 @@ export const Sidebar: React.FC<SidebarProps> = ({
       } else {
         setSelectedPaths([nextPath]);
         setSelectionAnchor(nextPath);
+        const nextNode =
+          visibleNodeByKey.get(normalizePathKey(nextPath)) ??
+          findNodeInTrees(workspaceTrees, nextPath);
+        if (nextNode && nextNode.kind === 'image') {
+          onPreviewImageNode?.(nextNode);
+        }
       }
-      const el = treeScrollRef.current?.querySelector<HTMLElement>(
-        `[data-tree-path="${CSS.escape(nextPath)}"]`
-      );
-      el?.scrollIntoView({ block: 'nearest' });
+      if (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') {
+        const el = treeScrollRef.current?.querySelector<HTMLElement>(
+          `[data-tree-path="${CSS.escape(nextPath)}"]`
+        );
+        if (typeof el?.scrollIntoView === 'function') {
+          el.scrollIntoView({ block: 'nearest' });
+        }
+      }
       return true;
     }
 
@@ -1939,6 +1973,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             {/* Main File Tree (Single-Root or Multi-Root Parallel Sections) */}
             <div
               ref={treeScrollRef}
+              data-sidebar-tree="true"
               tabIndex={0}
               onKeyDown={handleTreeKeyDown}
               onContextMenu={(e) => {

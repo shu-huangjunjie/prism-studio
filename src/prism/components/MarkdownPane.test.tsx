@@ -259,4 +259,102 @@ describe('MarkdownPane native edit, split live preview, and direct save', () => 
       expect(scrollEl.scrollTop).toBeGreaterThan(500);
     });
   });
+
+  it('auto-reloads open Markdown document when Agent updates the file on disk, and warns cleanly if local edits are unsaved', async () => {
+    const { rerender } = render(
+      <MarkdownPane
+        tabId={'D:\\thesis\\口播逐字稿.md'}
+        filePath={'D:\\thesis\\口播逐字稿.md'}
+        assetBaseUrl=""
+        theme="light"
+        fontSize={16}
+        contentWidth="comfortable"
+        isActive
+        externalCheckTick={0}
+        onOpenLocalPath={vi.fn()}
+        runtimes={[]}
+        preferredPython={null}
+        onChangePreferredPython={vi.fn()}
+        isRunning={false}
+        onRunCode={vi.fn()}
+        onStopRun={vi.fn()}
+      />
+    );
+
+    expect(await screen.findByText('原始正文内容。')).toBeTruthy();
+
+    // Agent modifies the Markdown file on disk and bumps externalCheckTick
+    mockReadMarkdownDocument.mockResolvedValueOnce({
+      name: '口播逐字稿.md',
+      path: 'D:\\thesis\\口播逐字稿.md',
+      slashPath: 'D:/thesis/口播逐字稿.md',
+      parentSlashPath: 'D:/thesis',
+      language: 'markdown',
+      content: '# 第 1 页\n\nAgent 刚刚更新的最新内容。',
+      sizeBytes: 48,
+      modifiedMs: 1700000005000,
+    });
+
+    rerender(
+      <MarkdownPane
+        tabId={'D:\\thesis\\口播逐字稿.md'}
+        filePath={'D:\\thesis\\口播逐字稿.md'}
+        assetBaseUrl=""
+        theme="light"
+        fontSize={16}
+        contentWidth="comfortable"
+        isActive
+        externalCheckTick={1}
+        onOpenLocalPath={vi.fn()}
+        runtimes={[]}
+        preferredPython={null}
+        onChangePreferredPython={vi.fn()}
+        isRunning={false}
+        onRunCode={vi.fn()}
+        onStopRun={vi.fn()}
+      />
+    );
+
+    expect(await screen.findByText('Agent 刚刚更新的最新内容。')).toBeTruthy();
+    expect(screen.getByText('已同步最新修改')).toBeTruthy();
+
+    // Now make a local unsaved edit, then simulate another Agent edit -> must NOT overwrite unsaved edits silently
+    fireEvent.click(document.querySelector('[data-md-mode="split"]') as HTMLElement);
+    const editor = (await screen.findByTestId('mock-md-editor')) as HTMLTextAreaElement;
+    fireEvent.change(editor, { target: { value: '# 我的未保存草稿' } });
+
+    mockReadMarkdownDocument.mockResolvedValueOnce({
+      name: '口播逐字稿.md',
+      path: 'D:\\thesis\\口播逐字稿.md',
+      slashPath: 'D:/thesis/口播逐字稿.md',
+      parentSlashPath: 'D:/thesis',
+      language: 'markdown',
+      content: '# 第 1 页\n\nAgent 第二次写入。',
+      sizeBytes: 44,
+      modifiedMs: 1700000009000,
+    });
+
+    rerender(
+      <MarkdownPane
+        tabId={'D:\\thesis\\口播逐字稿.md'}
+        filePath={'D:\\thesis\\口播逐字稿.md'}
+        assetBaseUrl=""
+        theme="light"
+        fontSize={16}
+        contentWidth="comfortable"
+        isActive
+        externalCheckTick={2}
+        onOpenLocalPath={vi.fn()}
+        runtimes={[]}
+        preferredPython={null}
+        onChangePreferredPython={vi.fn()}
+        isRunning={false}
+        onRunCode={vi.fn()}
+        onStopRun={vi.fn()}
+      />
+    );
+
+    expect(await screen.findByText(/检测到磁盘上的原 Markdown 文件已被外部程序更新/)).toBeTruthy();
+    expect(editor.value).toBe('# 我的未保存草稿');
+  });
 });
