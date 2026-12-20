@@ -29,6 +29,7 @@ interface StatusBarProps {
   activeTab: OpenTab | null;
   editorStatus: EditorCursorStatus | null;
   fontSize: number;
+  zoomPctOverride?: number | null;
   onResetZoom: () => void;
   isRunning: boolean;
   consoleOpen: boolean;
@@ -65,6 +66,7 @@ export const StatusBar: React.FC<StatusBarProps> = ({
   activeTab,
   editorStatus,
   fontSize,
+  zoomPctOverride,
   onResetZoom,
   isRunning,
   consoleOpen,
@@ -83,7 +85,7 @@ export const StatusBar: React.FC<StatusBarProps> = ({
       ? preferredPython
       : pythonRuntimes[0]?.executable || '';
 
-  const zoomPct = Math.round((fontSize / 16) * 100);
+  const zoomPct = zoomPctOverride ?? Math.round((fontSize / 16) * 100);
   const effectiveShort = effectiveWorkingDir
     ? getPathBasename(effectiveWorkingDir)
     : null;

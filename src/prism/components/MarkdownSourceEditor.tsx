@@ -15,6 +15,14 @@ import { EditorView, keymap, type ViewUpdate } from '@codemirror/view';
 import { oneDark } from '@codemirror/theme-one-dark';
 import type { EditorCursorStatus } from '@/components/StatusBar';
 import type { ThemeMode } from '@/types';
+import {
+  extractImageFilesFromDataTransfer,
+  formatMarkdownImageInsertion,
+  isImageFilePath,
+  type MarkdownImageSnippetItem,
+  parseSidebarDraggedFile,
+  PRISM_SIDEBAR_FILE_MIME,
+} from '@/utils/markdownImageUtils';
 
 export interface MarkdownEditorScrollAnchor {
   ratio: number;
@@ -31,6 +39,7 @@ export interface MarkdownEditorHandle {
   wrapSelection: (prefix: string, suffix: string, placeholder: string) => void;
   toggleLinePrefix: (prefix: string) => void;
   insertSnippet: (snippet: string, cursorOffset?: number) => void;
+  insertImages: (items: MarkdownImageSnippetItem[]) => void;
   jumpToLine: (lineNumber: number) => void;
   scrollToLineAtTop: (lineNumber: number) => void;
   setScrollRatio: (ratio: number) => void;
@@ -47,6 +56,10 @@ export interface MarkdownSourceEditorProps {
   onCursorStatusChange?: (status: EditorCursorStatus) => void;
   onScrollRatioChange?: (ratio: number) => void;
   onEditorReady?: () => void;
+  onPasteImageFiles?: (files: File[]) => void;
+  onPasteEmptyClipboardFallback?: () => void;
+  onDropImageFiles?: (files: File[]) => void;
+  onDropSidebarImagePath?: (filePath: string) => void;
 }
 
 const MarkdownSourceEditor = forwardRef<
@@ -64,6 +77,10 @@ const MarkdownSourceEditor = forwardRef<
       onCursorStatusChange,
       onScrollRatioChange,
       onEditorReady,
+      onPasteImageFiles,
+      onPasteEmptyClipboardFallback,
+      onDropImageFiles,
+      onDropSidebarImagePath,
     },
     ref
   ) => {
@@ -76,6 +93,14 @@ const MarkdownSourceEditor = forwardRef<
     onScrollRatioRef.current = onScrollRatioChange;
     const onEditorReadyRef = useRef(onEditorReady);
     onEditorReadyRef.current = onEditorReady;
+    const onPasteImageFilesRef = useRef(onPasteImageFiles);
+    onPasteImageFilesRef.current = onPasteImageFiles;
+    const onPasteEmptyFallbackRef = useRef(onPasteEmptyClipboardFallback);
+    onPasteEmptyFallbackRef.current = onPasteEmptyClipboardFallback;
+    const onDropImageFilesRef = useRef(onDropImageFiles);
+    onDropImageFilesRef.current = onDropImageFiles;
+    const onDropSidebarImageRef = useRef(onDropSidebarImagePath);
+    onDropSidebarImageRef.current = onDropSidebarImagePath;
 
     const suppressScrollEventUntilRef = useRef<number>(0);
     const scrollListenerCleanupRef = useRef<(() => void) | null>(null);
@@ -227,6 +252,27 @@ const MarkdownSourceEditor = forwardRef<
           });
           view.focus();
         },
+        insertImages: (items: MarkdownImageSnippetItem[]) => {
+          const view = viewRef.current;
+          if (!view || items.length === 0) return;
+          const { from, to } = view.state.selection.main;
+          const formatted = formatMarkdownImageInsertion(
+            view.state.doc.toString(),
+            from,
+            to,
+            items
+          );
+          if (!formatted.text) return;
+          view.dispatch({
+            changes: { from, to, insert: formatted.text },
+            selection: {
+              anchor: from + formatted.selectionStart,
+              head: from + formatted.selectionEnd,
+            },
+            scrollIntoView: true,
+          });
+          view.focus();
+        },
         jumpToLine: (lineNumber: number) => {
           const view = viewRef.current;
           if (!view) return;
@@ -307,12 +353,85 @@ const MarkdownSourceEditor = forwardRef<
         }
       });
 
+      const mediaDomHandlers = EditorView.domEventHandlers({
+        paste: (event) => {
+          const dt = event.clipboardData;
+          if (!dt) return false;
+          const imageFiles = extractImageFilesFromDataTransfer(dt);
+          if (imageFiles.length > 0 && onPasteImageFilesRef.current) {
+            event.preventDefault();
+            onPasteImageFilesRef.current(imageFiles);
+            return true;
+          }
+          const hasText = Boolean(
+            dt.getData('text/plain') || dt.getData('text/html')
+          );
+          if (!hasText && onPasteEmptyFallbackRef.current) {
+            event.preventDefault();
+            onPasteEmptyFallbackRef.current();
+            return true;
+          }
+          return false;
+        },
+        dragover: (event) => {
+          const types = Array.from(event.dataTransfer?.types ?? []);
+          if (
+            types.includes(PRISM_SIDEBAR_FILE_MIME) ||
+            types.includes('Files')
+          ) {
+            event.preventDefault();
+            if (event.dataTransfer) {
+              event.dataTransfer.dropEffect = 'copy';
+            }
+            return true;
+          }
+          return false;
+        },
+        drop: (event, view) => {
+          const dt = event.dataTransfer;
+          if (!dt) return false;
+
+          const moveCursorToDropPoint = () => {
+            const pos = view.posAtCoords({
+              x: event.clientX,
+              y: event.clientY,
+            });
+            if (typeof pos === 'number') {
+              view.dispatch({ selection: { anchor: pos } });
+            }
+          };
+
+          const sidebarItem = parseSidebarDraggedFile(dt);
+          if (
+            sidebarItem &&
+            (sidebarItem.kind === 'image' || isImageFilePath(sidebarItem.path)) &&
+            onDropSidebarImageRef.current
+          ) {
+            event.preventDefault();
+            moveCursorToDropPoint();
+            onDropSidebarImageRef.current(sidebarItem.path);
+            return true;
+          }
+
+          const imageFiles = extractImageFilesFromDataTransfer(dt);
+          if (imageFiles.length > 0 && onDropImageFilesRef.current) {
+            event.preventDefault();
+            moveCursorToDropPoint();
+            onDropImageFilesRef.current(imageFiles);
+            return true;
+          }
+
+          return false;
+        },
+      });
+
       const exts = [
         saveKeymap,
         EditorState.tabSize.of(2),
         indentUnit.of('  '),
         search({ top: true }),
         cursorListener,
+        mediaDomHandlers,
         markdown(),
       ];
 

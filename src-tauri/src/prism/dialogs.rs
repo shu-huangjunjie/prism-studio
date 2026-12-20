@@ -10,9 +10,9 @@ use windows::{
         },
         UI::Shell::{
             Common::COMDLG_FILTERSPEC, FileOpenDialog, FileSaveDialog, IFileOpenDialog,
-            IFileSaveDialog, IShellItem, SHCreateItemFromParsingName, FOS_FILEMUSTEXIST,
-            FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FOS_OVERWRITEPROMPT, FOS_PATHMUSTEXIST,
-            FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
+            IFileSaveDialog, IShellItem, SHCreateItemFromParsingName, FOS_ALLOWMULTISELECT,
+            FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FOS_OVERWRITEPROMPT,
+            FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
         },
     },
 };
@@ -57,6 +57,21 @@ pub fn pick_document(owner: isize, initial_dir: String) -> Result<Option<String>
         .map_err(|_| "文件选择窗口异常退出".to_string())?
 }
 
+pub fn pick_images(owner: isize, initial_dir: String) -> Result<Vec<String>, String> {
+    std::thread::Builder::new()
+        .name("docprism-image-picker".into())
+        .spawn(move || {
+            unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }
+                .ok()
+                .map_err(|e| format!("无法初始化图片选择窗口：{e}"))?;
+            let _apt = ComApartment;
+            show_images_dialog(owner, &initial_dir).map_err(|e| format!("选择图片失败：{e}"))
+        })
+        .map_err(|e| format!("无法启动图片选择线程：{e}"))?
+        .join()
+        .map_err(|_| "图片选择窗口异常退出".to_string())?
+}
+
 fn show_folder_dialog(owner: isize, initial_dir: &str) -> windows::core::Result<Option<String>> {
     unsafe {
         let dialog: IFileOpenDialog =
@@ -82,6 +97,7 @@ fn show_folder_dialog(owner: isize, initial_dir: &str) -> windows::core::Result<
         extract_result_path(&dialog)
     }
 }
+
 
 fn show_file_dialog(owner: isize, initial_dir: &str) -> windows::core::Result<Option<String>> {
     unsafe {
@@ -134,6 +150,59 @@ fn show_file_dialog(owner: isize, initial_dir: &str) -> windows::core::Result<Op
             };
         }
         extract_result_path(&dialog)
+    }
+}
+
+fn show_images_dialog(owner: isize, initial_dir: &str) -> windows::core::Result<Vec<String>> {
+    unsafe {
+        let dialog: IFileOpenDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+        dialog.SetOptions(
+            dialog.GetOptions()?
+                | FOS_ALLOWMULTISELECT
+                | FOS_FORCEFILESYSTEM
+                | FOS_PATHMUSTEXIST
+                | FOS_FILEMUSTEXIST
+                | FOS_NOCHANGEDIR,
+        )?;
+        dialog.SetTitle(w!("选择要插入的图片（支持多选）"))?;
+        dialog.SetOkButtonLabel(w!("插入图片"))?;
+
+        let filters = [
+            COMDLG_FILTERSPEC {
+                pszName: PCWSTR(w!("图片文件 (*.png;*.jpg;*.jpeg;*.webp;*.gif;*.svg;*.bmp;*.avif)").as_ptr()),
+                pszSpec: PCWSTR(w!("*.png;*.jpg;*.jpeg;*.jfif;*.webp;*.gif;*.svg;*.bmp;*.avif;*.ico").as_ptr()),
+            },
+            COMDLG_FILTERSPEC {
+                pszName: PCWSTR(w!("所有文件 (*.*)").as_ptr()),
+                pszSpec: PCWSTR(w!("*.*").as_ptr()),
+            },
+        ];
+        let _ = dialog.SetFileTypes(&filters);
+        let _ = dialog.SetFileTypeIndex(1);
+        set_initial_folder(&dialog, initial_dir);
+
+        if let Err(err) = dialog.Show(Some(HWND(owner as *mut _))) {
+            return if err.code() == HRESULT::from_win32(ERROR_CANCELLED.0) {
+                Ok(Vec::new())
+            } else {
+                Err(err)
+            };
+        }
+
+        let items = dialog.GetResults()?;
+        let count = items.GetCount()?;
+        let mut results = Vec::with_capacity(count as usize);
+        for idx in 0..count {
+            let item = items.GetItemAt(idx)?;
+            let raw_path = item.GetDisplayName(SIGDN_FILESYSPATH)?;
+            let path_str = raw_path.to_string();
+            CoTaskMemFree(Some(raw_path.0.cast()));
+            if let Ok(p) = path_str {
+                results.push(normalize_windows_path(&p));
+            }
+        }
+        Ok(results)
     }
 }
 

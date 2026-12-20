@@ -62,9 +62,11 @@ interface TopBarProps {
   theme: ThemeMode;
   onChangeTheme: (theme: ThemeMode) => void;
   fontSize: number;
+  zoomPctOverride?: number | null;
   onChangeFontSize: (delta: number) => void;
   onResetFontSize: () => void;
   contentWidth: ContentWidth;
+  widthLabelOverride?: string | null;
   onCycleWidth: () => void;
   isPortable?: boolean;
   // Merged Workspace Session Strip props (formerly second row WorkspaceBar)
@@ -110,9 +112,11 @@ export const TopBar: React.FC<TopBarProps> = ({
   theme,
   onChangeTheme,
   fontSize,
+  zoomPctOverride,
   onChangeFontSize,
   onResetFontSize,
   contentWidth,
+  widthLabelOverride,
   onCycleWidth,
   workspaces,
   activeWorkspaceId,
@@ -788,7 +792,7 @@ export const TopBar: React.FC<TopBarProps> = ({
             title="点击重置为 100% 默认大小 (16px / Ctrl+0)"
             className="px-1 font-mono text-[10.5px] min-w-[36px] text-center hover:opacity-80 cursor-pointer"
           >
-            {Math.round((fontSize / 16) * 100)}%
+            {zoomPctOverride ?? Math.round((fontSize / 16) * 100)}%
           </button>
           <button
             type="button"
@@ -812,7 +816,7 @@ export const TopBar: React.FC<TopBarProps> = ({
               color: 'var(--dp-text-secondary)',
             }}
           >
-            {widthLabels[contentWidth]}
+            {widthLabelOverride || widthLabels[contentWidth]}
           </button>
         )}
 

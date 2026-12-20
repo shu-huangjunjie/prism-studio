@@ -45,6 +45,10 @@ import type {
   WorkspaceSearchHit,
 } from '@/types';
 import {
+  isImageFilePath,
+  PRISM_SIDEBAR_FILE_MIME,
+} from '@/utils/markdownImageUtils';
+import {
   computeTreeRangeSelection,
   formatPathsForClipboard,
   getPathBasename,
@@ -1424,11 +1428,35 @@ export const Sidebar: React.FC<SidebarProps> = ({
       if (budget) budget.count += 1;
       const isActive = pathsEqual(activePath, node.path);
       const isHighlighted = highlightedPath === node.path;
+      const isDraggableImage =
+        node.kind === 'image' || isImageFilePath(node.path);
       rendered.push(
         <div
           key={node.path}
           data-tree-path={node.path}
           data-selected={isSelected ? 'true' : undefined}
+          draggable={isDraggableImage || undefined}
+          onDragStart={
+            isDraggableImage
+              ? (e) => {
+                  e.dataTransfer.setData(
+                    PRISM_SIDEBAR_FILE_MIME,
+                    JSON.stringify({
+                      path: node.path,
+                      name: node.name,
+                      kind: node.kind,
+                    })
+                  );
+                  e.dataTransfer.setData('text/plain', node.path);
+                  e.dataTransfer.effectAllowed = 'copy';
+                }
+              : undefined
+          }
+          title={
+            isDraggableImage
+              ? `${node.name}（可拖入 Markdown 编辑器直接插图）`
+              : undefined
+          }
           style={{
             paddingLeft: `${18 + depth * 13}px`,
             backgroundColor:

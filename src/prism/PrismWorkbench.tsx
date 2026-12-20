@@ -9,7 +9,7 @@ import React, {
 import { listen } from '@tauri-apps/api/event';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { getCurrentWindow } from '@tauri-apps/api/window';
-import { AlertTriangle, Loader2, Sparkles, X } from 'lucide-react';
+import { AlertTriangle, ImagePlus, Loader2, Sparkles, X } from 'lucide-react';
 import {
   drainPrismBridgeActions,
   getBootstrap,
@@ -34,7 +34,13 @@ import {
 import { FileInfoPane } from '@/components/FileInfoPane';
 import { HtmlPane } from '@/components/HtmlPane';
 import { ImagePane, type ImageGalleryItem } from '@/components/ImagePane';
-import { MarkdownPane } from '@/components/MarkdownPane';
+import {
+  clampMarkdownZoom,
+  DEFAULT_MARKDOWN_MARGIN_PX,
+  MARKDOWN_WIDE_PRESET_PX,
+  MarkdownPane,
+  type MarkdownViewMode,
+} from '@/components/MarkdownPane';
 import { OutlineToc } from '@/components/OutlineToc';
 import { type CommandItem, QuickOpenModal } from '@/components/QuickOpenModal';
 import { Sidebar, type SidebarTabMode } from '@/components/Sidebar';
@@ -74,6 +80,7 @@ import {
   subscribeKeybindings,
   type ResolvedKeybindings,
 } from '@app/utils/keybindings';
+import { isImageFilePath } from '@/utils/markdownImageUtils';
 import {
   countMultiRootFiles,
   createEmptyWorkspaceSession,
@@ -103,6 +110,9 @@ const DEFAULT_PREFS: UserPreferences = {
   theme: 'light',
   fontSize: 16,
   contentWidth: 'comfortable',
+  markdownZoom: 1,
+  markdownWidthPx: null,
+  markdownMarginPx: DEFAULT_MARKDOWN_MARGIN_PX,
   lastWorkspace: null,
   recentWorkspaces: [],
   recentFiles: [],
@@ -278,8 +288,6 @@ export const PrismWorkbench: React.FC<PrismWorkbenchProps> = ({
     mode: 'files' | 'commands';
   }>({ open: false, mode: 'files' });
 
-  const [isDraggingOver, setIsDraggingOver] = useState(false);
-
   // Code Runner & Console Drawer state
   const [consoleOpen, setConsoleOpen] = useState(false);
   const [activeRunId, setActiveRunId] = useState<string | null>(null);
@@ -307,12 +315,22 @@ export const PrismWorkbench: React.FC<PrismWorkbenchProps> = ({
   const [openingWorkspacePath, setOpeningWorkspacePath] = useState<string | null>(
     null
   );
-  const [isDragOver, setIsDragOver] = useState<boolean>(false);
+  const [dragDropOverlay, setDragDropOverlay] = useState<{
+    mode: 'open' | 'insert-md-image';
+    count: number;
+  } | null>(null);
+  const draggedPathsRef = useRef<string[]>([]);
   const [workspaceNotice, setWorkspaceNotice] = useState<{
     kind: 'error' | 'info';
     text: string;
   } | null>(null);
-  const [zoomHudSize, setZoomHudSize] = useState<number | null>(null);
+  const [zoomHud, setZoomHud] = useState<{
+    label: string;
+    pct: number;
+    detail?: string;
+  } | null>(null);
+  const [activeMarkdownViewMode, setActiveMarkdownViewMode] =
+    useState<MarkdownViewMode>('preview');
   const [forceEditorTabIds, setForceEditorTabIds] = useState<Record<string, boolean>>({});
 
   const showWorkspaceNotice = useCallback(
@@ -395,6 +413,16 @@ export const PrismWorkbench: React.FC<PrismWorkbenchProps> = ({
 
   const activeFocusedTab =
     activeWorkspace.focusedPane === 'right' ? rightActiveTab : leftActiveTab;
+  const activeFocusedTabRef = useRef<OpenTab | null>(activeFocusedTab);
+  activeFocusedTabRef.current = activeFocusedTab;
+  const activeMarkdownViewModeRef = useRef<MarkdownViewMode>(
+    activeMarkdownViewMode
+  );
+  activeMarkdownViewModeRef.current = activeMarkdownViewMode;
+  const isMarkdownPreviewActive =
+    activeFocusedTab?.kind === 'markdown' && activeMarkdownViewMode === 'preview';
+  const markdownZoom = clampMarkdownZoom(prefs.markdownZoom ?? 1);
+  const markdownZoomPct = Math.round(markdownZoom * 100);
 
   const resolvedCwd = useMemo(
     () =>
@@ -1774,51 +1802,53 @@ export const PrismWorkbench: React.FC<PrismWorkbenchProps> = ({
     };
   }, [flushBridgeQueue]);
 
-  // Native file/folder drag & drop support in Tauri v2
-  useEffect(() => {
-    if (!isTauriRuntime()) return;
-    let unlisten: (() => void) | undefined;
-    getCurrentWebview()
-      .onDragDropEvent((event) => {
-        if (event.payload.type === 'enter' || event.payload.type === 'over') {
-          setIsDraggingOver((prev) => (prev ? prev : true));
-        } else if (event.payload.type === 'leave') {
-          setIsDraggingOver(false);
-        } else if (event.payload.type === 'drop') {
-          setIsDraggingOver(false);
-          for (const droppedPath of event.payload.paths) {
-            void openArbitraryLocalPath(droppedPath, false);
-          }
-        }
-      })
-      .then((fn) => {
-        unlisten = fn;
-      })
-      .catch(console.error);
-
-    return () => {
-      unlisten?.();
-    };
-  }, [openArbitraryLocalPath]);
-
   // Global Zoom HUD & Ctrl + Mouse Wheel Zoom
-  const showZoomHud = useCallback((nextSize: number) => {
-    setZoomHudSize(nextSize);
-    if (zoomHudTimerRef.current !== null) {
-      window.clearTimeout(zoomHudTimerRef.current);
-    }
-    zoomHudTimerRef.current = window.setTimeout(() => {
-      setZoomHudSize(null);
-    }, 1000);
-  }, []);
+  const showZoomHud = useCallback(
+    (pct: number, detail?: string, label = '缩放') => {
+      setZoomHud({ label, pct, detail });
+      if (zoomHudTimerRef.current !== null) {
+        window.clearTimeout(zoomHudTimerRef.current);
+      }
+      zoomHudTimerRef.current = window.setTimeout(() => {
+        setZoomHud(null);
+      }, 1000);
+    },
+    []
+  );
 
   const adjustFontSize = useCallback(
     (delta: number) => {
       persistPrefs((prev) => {
         const nextSize = Math.min(38, Math.max(10, prev.fontSize + delta));
-        showZoomHud(nextSize);
+        showZoomHud(Math.round((nextSize / 16) * 100), `${nextSize}px`);
         if (nextSize === prev.fontSize) return prev;
         return { ...prev, fontSize: nextSize };
+      });
+    },
+    [persistPrefs, showZoomHud]
+  );
+
+  const updateMarkdownZoom = useCallback(
+    (nextRaw: number) => {
+      const nextZoom = clampMarkdownZoom(nextRaw);
+      persistPrefs((prev) => {
+        const curZoom = clampMarkdownZoom(prev.markdownZoom ?? 1);
+        showZoomHud(Math.round(nextZoom * 100), undefined, '文档缩放');
+        if (Math.abs(nextZoom - curZoom) < 0.001) return prev;
+        return { ...prev, markdownZoom: nextZoom };
+      });
+    },
+    [persistPrefs, showZoomHud]
+  );
+
+  const adjustMarkdownZoom = useCallback(
+    (delta: number) => {
+      persistPrefs((prev) => {
+        const curZoom = clampMarkdownZoom(prev.markdownZoom ?? 1);
+        const nextZoom = clampMarkdownZoom(curZoom + delta);
+        showZoomHud(Math.round(nextZoom * 100), undefined, '文档缩放');
+        if (Math.abs(nextZoom - curZoom) < 0.001) return prev;
+        return { ...prev, markdownZoom: nextZoom };
       });
     },
     [persistPrefs, showZoomHud]
@@ -1827,9 +1857,10 @@ export const PrismWorkbench: React.FC<PrismWorkbenchProps> = ({
   const resetFontSize = useCallback(() => {
     window.dispatchEvent(new Event('prism://reset-ui-zoom'));
     persistPrefs((prev) => {
-      showZoomHud(16);
-      if (prev.fontSize === 16) return prev;
-      return { ...prev, fontSize: 16 };
+      const curZoom = clampMarkdownZoom(prev.markdownZoom ?? 1);
+      showZoomHud(100, prev.fontSize !== 16 ? '16px' : undefined);
+      if (prev.fontSize === 16 && Math.abs(curZoom - 1) < 0.001) return prev;
+      return { ...prev, fontSize: 16, markdownZoom: 1 };
     });
   }, [persistPrefs, showZoomHud]);
 
@@ -1841,12 +1872,17 @@ export const PrismWorkbench: React.FC<PrismWorkbenchProps> = ({
         return;
       }
       const target = e.target as HTMLElement | null;
-      // Only adjust document/code fontSize when pointer is inside a Markdown or Code editor host.
-      // Image/PDF/Lightbox handle their own zoom; outer UI chrome triggers global UI zoom in App.tsx.
+      // Only adjust code/source editor fontSize here.
+      // Markdown preview, Image, PDF, and Lightbox handle their own proportional zoom;
+      // outer UI chrome triggers global UI zoom in App.tsx.
       if (!target?.closest('[data-doc-zoom-host="true"]')) {
         return;
       }
-      if (target.closest('[data-lightbox-modal="true"]')) {
+      if (
+        target.closest(
+          '[data-lightbox-modal="true"], [data-md-preview-zoom-host="true"]'
+        )
+      ) {
         return;
       }
 
@@ -2013,6 +2049,8 @@ export const PrismWorkbench: React.FC<PrismWorkbenchProps> = ({
             ? Math.min(26, Math.max(12, detail.fontSize))
             : prev.fontSize,
         contentWidth: detail.contentWidth ?? prev.contentWidth,
+        markdownWidthPx:
+          detail.contentWidth !== undefined ? null : prev.markdownWidthPx,
         restoreTabsOnStartup:
           typeof detail.restoreTabsOnStartup === 'boolean'
             ? detail.restoreTabsOnStartup
@@ -2034,21 +2072,59 @@ export const PrismWorkbench: React.FC<PrismWorkbenchProps> = ({
     );
   }, [prefs.fontSize, prefs.contentWidth]);
 
-  // Native Tauri Drag & Drop for opening dropped files or folders directly
+  // Unified Native Tauri Drag & Drop:
+  // - When editing a Markdown document (source/split mode) and dragging image file(s) from Explorer,
+  //   insert them directly into the Markdown document at the cursor.
+  // - Otherwise open dropped files or mount dropped folders directly in PrismStudio.
   useEffect(() => {
     if (!isTauriRuntime()) return;
     let mounted = true;
     let unlisten: (() => void) | null = null;
+    const isMarkdownImageInsertTarget = (paths: string[]): boolean => {
+      if (!isVisibleRef.current) return false;
+      const focusedTab = activeFocusedTabRef.current;
+      if (!focusedTab || focusedTab.kind !== 'markdown') return false;
+      if (activeMarkdownViewModeRef.current === 'preview') return false;
+      return paths.length > 0 && paths.every((p) => isImageFilePath(p));
+    };
+
     void getCurrentWebview()
       .onDragDropEvent(async (event) => {
         if (!mounted) return;
-        if (event.payload.type === 'enter' || event.payload.type === 'over') {
-          setIsDragOver(true);
+        if (event.payload.type === 'enter') {
+          const paths = event.payload.paths || [];
+          draggedPathsRef.current = paths;
+          setDragDropOverlay({
+            mode: isMarkdownImageInsertTarget(paths) ? 'insert-md-image' : 'open',
+            count: paths.length,
+          });
+        } else if (event.payload.type === 'over') {
+          setDragDropOverlay((prev) => {
+            if (prev) return prev;
+            const paths = draggedPathsRef.current;
+            return {
+              mode: isMarkdownImageInsertTarget(paths)
+                ? 'insert-md-image'
+                : 'open',
+              count: paths.length,
+            };
+          });
         } else if (event.payload.type === 'leave') {
-          setIsDragOver(false);
+          draggedPathsRef.current = [];
+          setDragDropOverlay(null);
         } else if (event.payload.type === 'drop') {
-          setIsDragOver(false);
+          draggedPathsRef.current = [];
+          setDragDropOverlay(null);
           const droppedPaths = event.payload.paths || [];
+          const focusedTab = activeFocusedTabRef.current;
+          if (focusedTab && isMarkdownImageInsertTarget(droppedPaths)) {
+            window.dispatchEvent(
+              new CustomEvent('prism://insert-markdown-images', {
+                detail: { tabId: focusedTab.id, paths: droppedPaths },
+              })
+            );
+            return;
+          }
           for (const rawPath of droppedPaths) {
             try {
               const desc = await inspectPath(rawPath);
@@ -2202,10 +2278,18 @@ export const PrismWorkbench: React.FC<PrismWorkbenchProps> = ({
         setConsoleOpen((v) => !v);
       } else if (matchesShortcut(e, keybindings['zoom-in'])) {
         e.preventDefault();
-        adjustFontSize(1);
+        if (isMarkdownPreviewActive) {
+          adjustMarkdownZoom(0.1);
+        } else {
+          adjustFontSize(1);
+        }
       } else if (matchesShortcut(e, keybindings['zoom-out'])) {
         e.preventDefault();
-        adjustFontSize(-1);
+        if (isMarkdownPreviewActive) {
+          adjustMarkdownZoom(-0.1);
+        } else {
+          adjustFontSize(-1);
+        }
       } else if (matchesShortcut(e, keybindings['zoom-reset'])) {
         e.preventDefault();
         resetFontSize();
@@ -2222,11 +2306,13 @@ export const PrismWorkbench: React.FC<PrismWorkbenchProps> = ({
     activeWorkspace.rightActiveId,
     activeWorkspace.rightTabs,
     adjustFontSize,
+    adjustMarkdownZoom,
     closeTab,
     handleNewScratchpad,
     handlePickFile,
     handlePickFolderInNewWorkspace,
     handlePickParallelFolder,
+    isMarkdownPreviewActive,
     keybindings,
     resetFontSize,
     updateActiveWorkspace,
@@ -2918,6 +3004,35 @@ export const PrismWorkbench: React.FC<PrismWorkbenchProps> = ({
               theme={prefs.theme}
               fontSize={prefs.fontSize}
               contentWidth={prefs.contentWidth}
+              previewZoom={markdownZoom}
+              onChangePreviewZoom={updateMarkdownZoom}
+              onResetPreviewZoom={() => updateMarkdownZoom(1)}
+              onChangeContentWidth={(nextWidth) =>
+                persistPrefs((prev) => ({
+                  ...prev,
+                  contentWidth: nextWidth,
+                  markdownWidthPx: null,
+                }))
+              }
+              markdownWidthPx={prefs.markdownWidthPx ?? null}
+              onChangeMarkdownWidthPx={(nextWidthPx) =>
+                persistPrefs((prev) => ({
+                  ...prev,
+                  markdownWidthPx: nextWidthPx,
+                }))
+              }
+              markdownMarginPx={
+                prefs.markdownMarginPx ?? DEFAULT_MARKDOWN_MARGIN_PX
+              }
+              onChangeMarkdownMarginPx={(nextMarginPx) =>
+                persistPrefs((prev) => ({
+                  ...prev,
+                  markdownMarginPx: nextMarginPx,
+                }))
+              }
+              onViewModeChange={
+                isPaneFocusedAndActive ? setActiveMarkdownViewMode : undefined
+              }
               isActive={isPaneFocusedAndActive}
               externalCheckTick={externalFileCheckTick}
               scrollTargetHeadingId={
@@ -2977,12 +3092,48 @@ export const PrismWorkbench: React.FC<PrismWorkbenchProps> = ({
 
   return (
     <div className="h-full w-full flex flex-col overflow-hidden relative">
-      {isDragOver && (
-        <div className="fixed inset-0 z-[140] pointer-events-none flex items-center justify-center bg-blue-950/45 backdrop-blur-[2px]">
-          <div className="px-7 py-5 rounded-2xl border-2 border-dashed border-sky-400 bg-slate-900/90 text-white shadow-2xl text-center space-y-1.5">
-            <div className="text-base font-bold">松开鼠标即可在棱镜工坊中打开</div>
-            <div className="text-xs text-sky-200">
-              支持拖入 PPT / Word / Excel / PDF / 视频 / STL / CSV / 代码或整个项目文件夹
+      {dragDropOverlay && (
+        <div
+          className={`fixed inset-0 z-[140] pointer-events-none flex items-center justify-center backdrop-blur-[2px] ${
+            dragDropOverlay.mode === 'insert-md-image'
+              ? 'bg-emerald-950/35'
+              : 'bg-blue-950/45'
+          }`}
+        >
+          <div
+            className={`px-7 py-5 rounded-2xl border-2 border-dashed bg-slate-900/92 text-white shadow-2xl text-center space-y-1.5 ${
+              dragDropOverlay.mode === 'insert-md-image'
+                ? 'border-emerald-400'
+                : 'border-sky-400'
+            }`}
+          >
+            <div className="text-base font-bold flex items-center justify-center gap-2">
+              {dragDropOverlay.mode === 'insert-md-image' ? (
+                <>
+                  <ImagePlus className="w-5 h-5 text-emerald-400" />
+                  <span>松开鼠标，将图片直接插入当前 Markdown 文档</span>
+                </>
+              ) : (
+                <>
+                  <Sparkles className="w-5 h-5 text-sky-400" />
+                  <span>松开鼠标即可在棱镜工坊中打开</span>
+                </>
+              )}
+            </div>
+            <div
+              className={`text-xs ${
+                dragDropOverlay.mode === 'insert-md-image'
+                  ? 'text-emerald-200'
+                  : 'text-sky-200'
+              }`}
+            >
+              {dragDropOverlay.mode === 'insert-md-image'
+                ? `${
+                    dragDropOverlay.count > 1
+                      ? `已检测到 ${dragDropOverlay.count} 张图片 · `
+                      : ''
+                  }将自动整理到文档旁 images/ 目录（或生成相对路径）并插入光标处`
+                : '支持拖入 PPT / Word / Excel / PDF / 视频 / STL / CSV / 代码或整个项目文件夹'}
             </div>
           </div>
         </div>
@@ -3034,13 +3185,28 @@ export const PrismWorkbench: React.FC<PrismWorkbenchProps> = ({
           persistPrefs((prev) => ({ ...prev, theme: nextTheme }));
         }}
         fontSize={prefs.fontSize}
-        onChangeFontSize={adjustFontSize}
+        zoomPctOverride={isMarkdownPreviewActive ? markdownZoomPct : null}
+        onChangeFontSize={(delta) => {
+          if (isMarkdownPreviewActive) {
+            adjustMarkdownZoom(delta > 0 ? 0.1 : -0.1);
+          } else {
+            adjustFontSize(delta);
+          }
+        }}
         onResetFontSize={resetFontSize}
         contentWidth={prefs.contentWidth}
+        widthLabelOverride={
+          prefs.markdownWidthPx != null
+            ? prefs.markdownWidthPx === MARKDOWN_WIDE_PRESET_PX
+              ? '宽版 1280px'
+              : `${prefs.markdownWidthPx}px`
+            : null
+        }
         onCycleWidth={() => {
           const order: ContentWidth[] = ['narrow', 'comfortable', 'wide'];
           persistPrefs((prev) => ({
             ...prev,
+            markdownWidthPx: null,
             contentWidth:
               order[(order.indexOf(prev.contentWidth) + 1) % order.length],
           }));
@@ -3339,6 +3505,7 @@ export const PrismWorkbench: React.FC<PrismWorkbenchProps> = ({
             : null
         }
         fontSize={prefs.fontSize}
+        zoomPctOverride={isMarkdownPreviewActive ? markdownZoomPct : null}
         onResetZoom={resetFontSize}
         isRunning={isCodeRunning}
         consoleOpen={consoleOpen}
@@ -3403,21 +3570,14 @@ export const PrismWorkbench: React.FC<PrismWorkbenchProps> = ({
         </div>
       )}
 
-      {zoomHudSize !== null && (
+      {zoomHud !== null && (
         <div className="fixed bottom-9 right-6 z-40 px-3.5 py-1.5 rounded-full bg-slate-900/90 text-white text-xs font-semibold shadow-lg border border-slate-700 pointer-events-none flex items-center gap-2">
-          <span>🔍 缩放 {Math.round((zoomHudSize / 16) * 100)}%</span>
-          <span className="text-slate-400 font-mono">({zoomHudSize}px)</span>
-        </div>
-      )}
-
-      {isDraggingOver && (
-        <div className="fixed inset-0 z-50 bg-blue-600/20 border-4 border-dashed border-blue-500 flex items-center justify-center pointer-events-none">
-          <div className="px-6 py-4 rounded-2xl bg-slate-900 text-white shadow-2xl flex items-center gap-3 text-sm font-bold">
-            <Sparkles className="w-5 h-5 text-sky-400" />
-            <span>
-              松开即可打开文档/代码；拖入文件夹将在新工作空间中独立开启（保留当前工作路径）
-            </span>
-          </div>
+          <span>
+            🔍 {zoomHud.label} {zoomHud.pct}%
+          </span>
+          {zoomHud.detail && (
+            <span className="text-slate-400 font-mono">({zoomHud.detail})</span>
+          )}
         </div>
       )}
     </div>

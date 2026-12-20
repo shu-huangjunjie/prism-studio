@@ -21,7 +21,9 @@ import type {
   GitDiffPayload,
   GitWorkspaceStatus,
   GlobalHotkeyStatus,
+  InsertedMarkdownImage,
   MarkdownDocument,
+  MarkdownImageCopyMode,
   OfficeCacheStats,
   OfficeEnginesInfo,
   OfficePdfPreviewPayload,
@@ -122,6 +124,58 @@ export async function pickDocumentFile(
   if (!isTauriRuntime()) return null;
   return invoke<FileDescriptor | null>('pick_document_file', {
     initialDir: initialDir ?? null,
+  });
+}
+
+export async function pickImageFiles(
+  initialDir?: string | null
+): Promise<string[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<string[]>('pick_image_files', {
+    initialDir: initialDir ?? null,
+  });
+}
+
+export async function importMarkdownImage(params: {
+  markdownPath: string;
+  sourcePath?: string | null;
+  base64Data?: string | null;
+  suggestedName?: string | null;
+  copyMode?: MarkdownImageCopyMode;
+}): Promise<InsertedMarkdownImage> {
+  if (!isTauriRuntime()) {
+    const rawName =
+      params.suggestedName ||
+      params.sourcePath?.split(/[\\/]/).pop() ||
+      'image.png';
+    const stem = rawName.replace(/\.[^.]+$/, '') || '图片说明';
+    const rel = `images/${rawName}`;
+    return {
+      savedPath: rel,
+      slashPath: rel,
+      relativePath: rel,
+      markdownHref: rel.replace(/ /g, '%20'),
+      altText: stem,
+      copied: true,
+    };
+  }
+  return invoke<InsertedMarkdownImage>('import_markdown_image', {
+    markdownPath: params.markdownPath,
+    sourcePath: params.sourcePath ?? null,
+    base64Data: params.base64Data ?? null,
+    suggestedName: params.suggestedName ?? null,
+    copyMode: params.copyMode ?? 'smart',
+  });
+}
+
+export async function importClipboardMarkdownImages(
+  markdownPath: string,
+  copyMode: MarkdownImageCopyMode = 'smart'
+): Promise<InsertedMarkdownImage[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<InsertedMarkdownImage[]>('import_clipboard_markdown_images', {
+    markdownPath,
+    copyMode,
   });
 }
 

@@ -2,6 +2,7 @@ import React, {
   Suspense,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -14,26 +15,34 @@ import {
   Check,
   ChevronDown,
   ChevronUp,
+  Clipboard,
   Code,
   Columns2,
   Copy,
   Eye,
   FileCode2,
+  FolderOpen,
+  Globe,
   Heading1,
   Heading2,
   Heading3,
+  ImagePlus,
   Italic,
   Link2,
   Link2Off,
   List,
   ListChecks,
   ListOrdered,
+  Loader2,
   Minus,
+  MoveHorizontal,
   Pencil,
+  Plus,
   Printer,
   Quote,
   Redo2,
   RefreshCw,
+  RotateCcw,
   Save,
   Search,
   Sigma,
@@ -46,8 +55,11 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import {
+  importClipboardMarkdownImages,
+  importMarkdownImage,
   isTauriRuntime,
   openInContextVault,
+  pickImageFiles,
   pickSaveDocument,
   readMarkdownDocument,
   saveTextDocument,
@@ -59,12 +71,25 @@ import type {
   ContentWidth,
   HeadingItem,
   MarkdownDocument,
+  MarkdownImageCopyMode,
   RuntimeProfile,
   SaveResult,
   ThemeMode,
 } from '@/types';
+import {
+  encodeMarkdownImageHref,
+  extensionFromImageMime,
+  extractImageFilesFromDataTransfer,
+  formatMarkdownImageInsertion,
+  isImageFilePath,
+  type MarkdownImageSnippetItem,
+  parseSidebarDraggedFile,
+  PRISM_SIDEBAR_FILE_MIME,
+  readBlobAsBase64,
+} from '@/utils/markdownImageUtils';
 import { renderMarkdownToHtml } from '@/utils/markdownRenderer';
 import { formatFileSize, slashToWindowsPath } from '@/utils/pathUtils';
+import { isStaticRasterImagePath } from '@/utils/sharpImageRenderer';
 import { isPathInsideRoot, pathsEqual } from '@/utils/workspaceUtils';
 
 const LazyMarkdownSourceEditor = React.lazy(
@@ -73,9 +98,45 @@ const LazyMarkdownSourceEditor = React.lazy(
 
 export type MarkdownViewMode = 'preview' | 'split' | 'source';
 
+export const MIN_MARKDOWN_ZOOM = 0.5;
+export const MAX_MARKDOWN_ZOOM = 2.5;
+export const MIN_MARKDOWN_WIDTH_PX = 600;
+export const MAX_MARKDOWN_WIDTH_PX = 2000;
+export const MARKDOWN_WIDE_PRESET_PX = 1280;
+export const DEFAULT_MARKDOWN_MARGIN_PX = 28;
+export const MIN_MARKDOWN_MARGIN_PX = 12;
+export const MAX_MARKDOWN_MARGIN_PX = 200;
+
+export const MARKDOWN_WIDTH_PRESETS_PX: Record<ContentWidth, number | null> = {
+  narrow: 760,
+  comfortable: 960,
+  wide: null,
+};
+
+export function clampMarkdownZoom(value: number): number {
+  if (!Number.isFinite(value)) return 1;
+  return Math.min(
+    MAX_MARKDOWN_ZOOM,
+    Math.max(MIN_MARKDOWN_ZOOM, Math.round(value * 100) / 100)
+  );
+}
+
 const VIEW_MODE_STORAGE_KEY = 'prism_md_view_mode_v1';
 const SPLIT_RATIO_STORAGE_KEY = 'prism_md_split_ratio_v1';
 const AUTO_SAVE_STORAGE_KEY = 'prism_md_auto_save_v1';
+const IMAGE_COPY_MODE_STORAGE_KEY = 'prism_md_image_copy_mode_v1';
+
+function loadSavedImageCopyMode(): MarkdownImageCopyMode {
+  try {
+    const raw = localStorage.getItem(IMAGE_COPY_MODE_STORAGE_KEY);
+    if (raw === 'smart' || raw === 'always_copy' || raw === 'relative_only') {
+      return raw;
+    }
+  } catch {
+    // ignore
+  }
+  return 'smart';
+}
 
 interface MarkdownPaneProps {
   tabId: string;
@@ -88,6 +149,15 @@ interface MarkdownPaneProps {
   theme: ThemeMode;
   fontSize: number;
   contentWidth: ContentWidth;
+  previewZoom?: number;
+  onChangePreviewZoom?: (nextZoom: number) => void;
+  onResetPreviewZoom?: () => void;
+  onChangeContentWidth?: (nextWidth: ContentWidth) => void;
+  markdownWidthPx?: number | null;
+  onChangeMarkdownWidthPx?: (nextWidthPx: number | null) => void;
+  markdownMarginPx?: number;
+  onChangeMarkdownMarginPx?: (nextMarginPx: number) => void;
+  onViewModeChange?: (mode: MarkdownViewMode) => void;
   isActive: boolean;
   externalCheckTick?: number;
   scrollTargetHeadingId?: string | null;
@@ -124,7 +194,7 @@ const MemoizedArticleBody = React.memo<ArticleBodyProps>(
   ({ html, onBodyClick }) => (
     <article
       onClick={onBodyClick}
-      className="dp-markdown-body dp-scroll-beyond-end"
+      className="dp-markdown-body"
       dangerouslySetInnerHTML={{ __html: html }}
     />
   ),
@@ -257,6 +327,15 @@ export const MarkdownPane: React.FC<MarkdownPaneProps> = ({
   theme,
   fontSize,
   contentWidth,
+  previewZoom,
+  onChangePreviewZoom,
+  onResetPreviewZoom,
+  onChangeContentWidth,
+  markdownWidthPx,
+  onChangeMarkdownWidthPx,
+  markdownMarginPx,
+  onChangeMarkdownMarginPx,
+  onViewModeChange,
   isActive,
   externalCheckTick = 0,
   scrollTargetHeadingId,
@@ -288,7 +367,10 @@ export const MarkdownPane: React.FC<MarkdownPaneProps> = ({
     useState<boolean>(false);
 
   const [lightboxSrc, setLightboxSrc] = useState<string | null>(null);
-  const [lightboxZoom, setLightboxZoom] = useState(1);
+  const [lightboxZoom, setLightboxZoom] = useState<number | 'fit'>('fit');
+  const [lightboxDims, setLightboxDims] = useState<{ w: number; h: number } | null>(
+    null
+  );
 
   // Reading UX enhancements: progress bar, back-to-top, copy toast, in-page search
   const [scrollProgress, setScrollProgress] = useState(0);
@@ -300,7 +382,91 @@ export const MarkdownPane: React.FC<MarkdownPaneProps> = ({
   const [findCount, setFindCount] = useState(0);
   const [findActiveIdx, setFindActiveIdx] = useState(0);
 
+  // Word-style whole-page preview zoom & adjustable page width / side margins
+  const [localPreviewZoom, setLocalPreviewZoom] = useState<number>(() =>
+    clampMarkdownZoom(previewZoom ?? 1)
+  );
+  const [localContentWidth, setLocalContentWidth] =
+    useState<ContentWidth>(contentWidth);
+  const [localWidthPx, setLocalWidthPx] = useState<number | null>(
+    markdownWidthPx ?? null
+  );
+  const [localMarginPx, setLocalMarginPx] = useState<number>(
+    markdownMarginPx ?? DEFAULT_MARKDOWN_MARGIN_PX
+  );
+  const [layoutPopoverOpen, setLayoutPopoverOpen] = useState(false);
+
+  // Word-like direct image insertion state (picker / Ctrl+V paste / drag-drop / URL)
+  const [imagePopoverOpen, setImagePopoverOpen] = useState(false);
+  const [isInsertingImage, setIsInsertingImage] = useState(false);
+  const [imageCopyMode, setImageCopyMode] = useState<MarkdownImageCopyMode>(
+    loadSavedImageCopyMode
+  );
+  const [imageUrlDraft, setImageUrlDraft] = useState('');
+  const [imageAltDraft, setImageAltDraft] = useState('');
+  const [editorDragActive, setEditorDragActive] = useState(false);
+
+  useEffect(() => {
+    setLocalContentWidth(contentWidth);
+  }, [contentWidth]);
+
+  useEffect(() => {
+    if (previewZoom !== undefined) {
+      setLocalPreviewZoom(clampMarkdownZoom(previewZoom));
+    }
+  }, [previewZoom]);
+
+  useEffect(() => {
+    if (markdownWidthPx !== undefined) {
+      setLocalWidthPx(markdownWidthPx);
+    }
+  }, [markdownWidthPx]);
+
+  useEffect(() => {
+    if (markdownMarginPx !== undefined) {
+      setLocalMarginPx(markdownMarginPx);
+    }
+  }, [markdownMarginPx]);
+
+  const effectivePreviewZoom = clampMarkdownZoom(
+    onChangePreviewZoom && previewZoom !== undefined
+      ? previewZoom
+      : localPreviewZoom
+  );
+  const effectiveContentWidth = onChangeContentWidth
+    ? contentWidth
+    : localContentWidth;
+  const effectiveCustomWidthPx = onChangeMarkdownWidthPx
+    ? (markdownWidthPx ?? null)
+    : localWidthPx;
+  const effectiveMarginPx = Math.min(
+    MAX_MARKDOWN_MARGIN_PX,
+    Math.max(
+      MIN_MARKDOWN_MARGIN_PX,
+      Math.round(
+        onChangeMarkdownMarginPx && markdownMarginPx !== undefined
+          ? markdownMarginPx
+          : localMarginPx
+      )
+    )
+  );
+
   const containerRef = useRef<HTMLDivElement>(null);
+  const zoomSurfaceRef = useRef<HTMLDivElement>(null);
+  const layoutPopoverRef = useRef<HTMLDivElement>(null);
+  const imagePopoverRef = useRef<HTMLDivElement>(null);
+  const imageTriggerRef = useRef<HTMLButtonElement>(null);
+  const hiddenImageInputRef = useRef<HTMLInputElement>(null);
+  const draftContentRef = useRef<string>(draftContent);
+  draftContentRef.current = draftContent;
+  const previewZoomRef = useRef<number>(effectivePreviewZoom);
+  const prevAppliedZoomRef = useRef<number>(effectivePreviewZoom);
+  const previewWheelAccumRef = useRef<number>(0);
+  const pendingZoomAnchorRef = useRef<{
+    fraction: number;
+    anchorY: number;
+  } | null>(null);
+  previewZoomRef.current = effectivePreviewZoom;
   const splitHostRef = useRef<HTMLDivElement>(null);
   const editorRef = useRef<MarkdownEditorHandle>(null);
   const findInputRef = useRef<HTMLInputElement>(null);
@@ -1233,7 +1399,12 @@ export const MarkdownPane: React.FC<MarkdownPaneProps> = ({
 
       const imgEl = target.closest<HTMLImageElement>('img.dp-zoomable-img');
       if (imgEl && imgEl.src) {
-        setLightboxZoom(1);
+        setLightboxZoom('fit');
+        setLightboxDims(
+          imgEl.naturalWidth > 0 && imgEl.naturalHeight > 0
+            ? { w: imgEl.naturalWidth, h: imgEl.naturalHeight }
+            : null
+        );
         setLightboxSrc(imgEl.src);
         return;
       }
@@ -1302,14 +1473,531 @@ export const MarkdownPane: React.FC<MarkdownPaneProps> = ({
     []
   );
 
-  const maxWidthClass =
+  const applyPreviewZoom = useCallback(
+    (nextRaw: number, anchorClientY?: number) => {
+      const nextZoom = clampMarkdownZoom(nextRaw);
+      if (Math.abs(nextZoom - previewZoomRef.current) < 0.001) return;
+
+      const host = containerRef.current;
+      const surface = zoomSurfaceRef.current;
+      if (host && surface) {
+        const hostRect = host.getBoundingClientRect();
+        const surfaceRect = surface.getBoundingClientRect();
+        const anchorY =
+          anchorClientY !== undefined
+            ? Math.min(host.clientHeight, Math.max(0, anchorClientY - hostRect.top))
+            : host.clientHeight * 0.25;
+        if (surfaceRect.height > 0) {
+          const surfaceTopInScroll = surfaceRect.top - hostRect.top + host.scrollTop;
+          const docY = host.scrollTop + anchorY - surfaceTopInScroll;
+          pendingZoomAnchorRef.current = {
+            fraction: Math.min(1, Math.max(0, docY / surfaceRect.height)),
+            anchorY,
+          };
+        }
+      }
+
+      if (onChangePreviewZoom) {
+        onChangePreviewZoom(nextZoom);
+      } else {
+        setLocalPreviewZoom(nextZoom);
+      }
+    },
+    [onChangePreviewZoom]
+  );
+
+  const stepPreviewZoom = useCallback(
+    (delta: number, anchorClientY?: number) => {
+      applyPreviewZoom(previewZoomRef.current + delta, anchorClientY);
+    },
+    [applyPreviewZoom]
+  );
+
+  const resetPreviewZoom = useCallback(() => {
+    if (onResetPreviewZoom) {
+      onResetPreviewZoom();
+    } else {
+      applyPreviewZoom(1);
+    }
+  }, [applyPreviewZoom, onResetPreviewZoom]);
+
+  const setContentWidthSafe = useCallback(
+    (next: ContentWidth) => {
+      if (onChangeContentWidth) onChangeContentWidth(next);
+      else setLocalContentWidth(next);
+    },
+    [onChangeContentWidth]
+  );
+
+  const setCustomWidthPxSafe = useCallback(
+    (next: number | null) => {
+      const clamped =
+        next === null
+          ? null
+          : Math.min(
+              MAX_MARKDOWN_WIDTH_PX,
+              Math.max(MIN_MARKDOWN_WIDTH_PX, Math.round(next / 10) * 10)
+            );
+      if (onChangeMarkdownWidthPx) onChangeMarkdownWidthPx(clamped);
+      else setLocalWidthPx(clamped);
+    },
+    [onChangeMarkdownWidthPx]
+  );
+
+  const setMarginPxSafe = useCallback(
+    (next: number) => {
+      const clamped = Math.min(
+        MAX_MARKDOWN_MARGIN_PX,
+        Math.max(MIN_MARKDOWN_MARGIN_PX, Math.round(next))
+      );
+      if (onChangeMarkdownMarginPx) onChangeMarkdownMarginPx(clamped);
+      else setLocalMarginPx(clamped);
+    },
+    [onChangeMarkdownMarginPx]
+  );
+
+  const selectLayoutPreset = useCallback(
+    (preset: 'narrow' | 'comfortable' | 'wide1280' | 'full') => {
+      if (preset === 'wide1280') {
+        setContentWidthSafe('comfortable');
+        setCustomWidthPxSafe(MARKDOWN_WIDE_PRESET_PX);
+      } else if (preset === 'full') {
+        setCustomWidthPxSafe(null);
+        setContentWidthSafe('wide');
+      } else {
+        setCustomWidthPxSafe(null);
+        setContentWidthSafe(preset);
+      }
+    },
+    [setContentWidthSafe, setCustomWidthPxSafe]
+  );
+
+  // Sync active Markdown view mode back to PrismWorkbench so TopBar/StatusBar zoom matches Preview
+  useEffect(() => {
+    if (isActive) {
+      onViewModeChange?.(viewMode);
+    }
+  }, [isActive, onViewModeChange, viewMode]);
+
+  // Close page width / margin popover on outside click or Escape
+  useEffect(() => {
+    if (!layoutPopoverOpen) return;
+    const onMouseDown = (e: MouseEvent) => {
+      if (
+        layoutPopoverRef.current &&
+        !layoutPopoverRef.current.contains(e.target as Node)
+      ) {
+        setLayoutPopoverOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setLayoutPopoverOpen(false);
+      }
+    };
+    window.addEventListener('mousedown', onMouseDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('mousedown', onMouseDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [layoutPopoverOpen]);
+
+  // Close layout popover when leaving preview mode
+  useEffect(() => {
+    if (viewMode !== 'preview' && layoutPopoverOpen) {
+      setLayoutPopoverOpen(false);
+    }
+  }, [layoutPopoverOpen, viewMode]);
+
+  // Close insert-image popover on outside click, Escape, or leaving editor modes
+  useEffect(() => {
+    if (!imagePopoverOpen) return;
+    if (viewMode === 'preview') {
+      setImagePopoverOpen(false);
+      return;
+    }
+    const onMouseDown = (e: MouseEvent) => {
+      const target = e.target as Node;
+      if (
+        imagePopoverRef.current?.contains(target) ||
+        imageTriggerRef.current?.contains(target)
+      ) {
+        return;
+      }
+      setImagePopoverOpen(false);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setImagePopoverOpen(false);
+      }
+    };
+    window.addEventListener('mousedown', onMouseDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('mousedown', onMouseDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [imagePopoverOpen, viewMode]);
+
+  const showQuickToast = useCallback((message: string, durationMs = 2400) => {
+    setSaveToast(message);
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = window.setTimeout(() => {
+      setSaveToast(null);
+    }, durationMs);
+  }, []);
+
+  const updateImageCopyMode = useCallback((nextMode: MarkdownImageCopyMode) => {
+    setImageCopyMode(nextMode);
+    try {
+      localStorage.setItem(IMAGE_COPY_MODE_STORAGE_KEY, nextMode);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const resolveImageTargetMarkdownPath = useCallback((): string | null => {
+    if (!isScratchpad && doc?.path) {
+      return doc.path;
+    }
+    if (defaultSaveDir) {
+      return defaultSaveDir;
+    }
+    if (!isTauriRuntime()) {
+      return doc?.path || filePath || 'demo/welcome.md';
+    }
+    return null;
+  }, [defaultSaveDir, doc?.path, filePath, isScratchpad]);
+
+  const insertImageItemsIntoEditor = useCallback(
+    (items: MarkdownImageSnippetItem[], toastMessage: string) => {
+      if (items.length === 0) return;
+      if (editorRef.current?.insertImages) {
+        editorRef.current.insertImages(items);
+      } else {
+        const cur = draftContentRef.current;
+        const formatted = formatMarkdownImageInsertion(
+          cur,
+          cur.length,
+          cur.length,
+          items
+        );
+        const next = `${cur}${formatted.text}`;
+        setDraftContent(next);
+        setPreviewContent(next);
+      }
+      setSaveError(null);
+      showQuickToast(toastMessage);
+    },
+    [showQuickToast]
+  );
+
+  const handleInsertLocalImagePaths = useCallback(
+    async (paths: string[]) => {
+      const validPaths = paths.filter((p) => p && isImageFilePath(p));
+      if (validPaths.length === 0) return;
+
+      const targetMdPath = resolveImageTargetMarkdownPath();
+      if (!targetMdPath) {
+        setSaveError('临时草稿尚未指定保存目录，请先点击「另存为」后再插入本地图片。');
+        return;
+      }
+
+      setIsInsertingImage(true);
+      setSaveError(null);
+      try {
+        const snippets: MarkdownImageSnippetItem[] = [];
+        let copiedCount = 0;
+        let lastRel = '';
+        for (const srcPath of validPaths) {
+          const imported = await importMarkdownImage({
+            markdownPath: targetMdPath,
+            sourcePath: srcPath,
+            copyMode: imageCopyMode,
+          });
+          snippets.push({
+            alt: imported.altText || '图片说明',
+            href: imported.markdownHref,
+          });
+          if (imported.copied) copiedCount += 1;
+          lastRel = imported.relativePath;
+        }
+        const toastMsg =
+          snippets.length === 1
+            ? copiedCount > 0
+              ? `已保存并插入 → ${lastRel}`
+              : `已插入图片 → ${lastRel}`
+            : `已插入 ${snippets.length} 张图片`;
+        insertImageItemsIntoEditor(snippets, toastMsg);
+      } catch (err) {
+        setSaveError(`插入图片失败：${String(err)}`);
+      } finally {
+        setIsInsertingImage(false);
+      }
+    },
+    [imageCopyMode, insertImageItemsIntoEditor, resolveImageTargetMarkdownPath]
+  );
+
+  const handleInsertImageBlobs = useCallback(
+    async (files: File[]) => {
+      if (files.length === 0) return;
+      const targetMdPath = resolveImageTargetMarkdownPath();
+      if (!targetMdPath) {
+        setSaveError('临时草稿尚未指定保存目录，请先点击「另存为」后再粘贴图片。');
+        return;
+      }
+
+      setIsInsertingImage(true);
+      setSaveError(null);
+      try {
+        const snippets: MarkdownImageSnippetItem[] = [];
+        let lastRel = '';
+        for (const file of files) {
+          const base64Data = await readBlobAsBase64(file);
+          const ext = extensionFromImageMime(file.type || '');
+          const suggestedName =
+            file.name && file.name.includes('.') ? file.name : `image.${ext}`;
+          const imported = await importMarkdownImage({
+            markdownPath: targetMdPath,
+            base64Data,
+            suggestedName,
+            copyMode: imageCopyMode,
+          });
+          snippets.push({
+            alt: imported.altText || '图片说明',
+            href: imported.markdownHref,
+          });
+          lastRel = imported.relativePath;
+        }
+        const toastMsg =
+          snippets.length === 1
+            ? `已保存并插入 → ${lastRel}`
+            : `已保存并插入 ${snippets.length} 张图片`;
+        insertImageItemsIntoEditor(snippets, toastMsg);
+      } catch (err) {
+        setSaveError(`保存粘贴图片失败：${String(err)}`);
+      } finally {
+        setIsInsertingImage(false);
+      }
+    },
+    [imageCopyMode, insertImageItemsIntoEditor, resolveImageTargetMarkdownPath]
+  );
+
+  const handlePasteClipboardImage = useCallback(
+    async (silentWhenEmpty = false) => {
+      const targetMdPath = resolveImageTargetMarkdownPath();
+      if (!targetMdPath) {
+        setSaveError('临时草稿尚未指定保存目录，请先点击「另存为」后再粘贴图片。');
+        return;
+      }
+
+      setImagePopoverOpen(false);
+      setIsInsertingImage(true);
+      setSaveError(null);
+      try {
+        if (isTauriRuntime()) {
+          const importedList = await importClipboardMarkdownImages(
+            targetMdPath,
+            imageCopyMode
+          );
+          if (importedList.length > 0) {
+            const snippets = importedList.map((item) => ({
+              alt: item.altText || '图片说明',
+              href: item.markdownHref,
+            }));
+            const msg =
+              snippets.length === 1
+                ? `已粘贴图片 → ${importedList[0].relativePath}`
+                : `已粘贴 ${snippets.length} 张图片`;
+            insertImageItemsIntoEditor(snippets, msg);
+            return;
+          }
+        } else if (
+          typeof navigator !== 'undefined' &&
+          navigator.clipboard &&
+          'read' in navigator.clipboard &&
+          typeof navigator.clipboard.read === 'function'
+        ) {
+          const clipItems = await navigator.clipboard.read();
+          const blobs: File[] = [];
+          for (const clipItem of clipItems) {
+            const imgType = clipItem.types.find((t) => t.startsWith('image/'));
+            if (imgType) {
+              const blob = await clipItem.getType(imgType);
+              const ext = extensionFromImageMime(imgType);
+              blobs.push(new File([blob], `image.${ext}`, { type: imgType }));
+            }
+          }
+          if (blobs.length > 0) {
+            await handleInsertImageBlobs(blobs);
+            return;
+          }
+        }
+
+        if (!silentWhenEmpty) {
+          showQuickToast('剪贴板暂无图片，可先截图再按 Ctrl+V');
+        }
+      } catch (err) {
+        if (!silentWhenEmpty) {
+          setSaveError(`读取剪贴板图片失败：${String(err)}`);
+        }
+      } finally {
+        setIsInsertingImage(false);
+      }
+    },
+    [
+      handleInsertImageBlobs,
+      imageCopyMode,
+      insertImageItemsIntoEditor,
+      resolveImageTargetMarkdownPath,
+      showQuickToast,
+    ]
+  );
+
+  const handlePickLocalImages = useCallback(async () => {
+    setImagePopoverOpen(false);
+    if (isTauriRuntime()) {
+      const initialDir = doc?.parentSlashPath
+        ? slashToWindowsPath(doc.parentSlashPath)
+        : defaultSaveDir ?? null;
+      try {
+        const pickedPaths = await pickImageFiles(initialDir);
+        if (pickedPaths.length > 0) {
+          await handleInsertLocalImagePaths(pickedPaths);
+        }
+      } catch (err) {
+        setSaveError(`选择图片失败：${String(err)}`);
+      }
+    } else {
+      hiddenImageInputRef.current?.click();
+    }
+  }, [defaultSaveDir, doc?.parentSlashPath, handleInsertLocalImagePaths]);
+
+  const handleInsertImageUrl = useCallback(() => {
+    const rawUrl = imageUrlDraft.trim();
+    if (!rawUrl) return;
+    const href = encodeMarkdownImageHref(rawUrl);
+    const alt = imageAltDraft.trim() || '图片说明';
+    insertImageItemsIntoEditor([{ alt, href }], '已插入图片链接');
+    setImageUrlDraft('');
+    setImageAltDraft('');
+    setImagePopoverOpen(false);
+  }, [imageAltDraft, imageUrlDraft, insertImageItemsIntoEditor]);
+
+  // Listen for native Tauri Explorer image drops forwarded from PrismWorkbench when editing this document
+  useEffect(() => {
+    if (!isActive || viewMode === 'preview') return;
+    const onExternalImageDrop = (e: Event) => {
+      const detail = (e as CustomEvent<{ tabId?: string; paths?: string[] }>).detail;
+      if (!detail?.paths || detail.paths.length === 0) return;
+      if (detail.tabId && detail.tabId !== tabId) return;
+      void handleInsertLocalImagePaths(detail.paths);
+    };
+    window.addEventListener('prism://insert-markdown-images', onExternalImageDrop);
+    return () => {
+      window.removeEventListener('prism://insert-markdown-images', onExternalImageDrop);
+    };
+  }, [handleInsertLocalImagePaths, isActive, tabId, viewMode]);
+
+  // Keep the reading anchor locked when zooming via Ctrl+wheel, toolbar buttons, or shortcuts
+  useLayoutEffect(() => {
+    const prevZoom = prevAppliedZoomRef.current;
+    prevAppliedZoomRef.current = effectivePreviewZoom;
+    const host = containerRef.current;
+    const surface = zoomSurfaceRef.current;
+    const pending = pendingZoomAnchorRef.current;
+    pendingZoomAnchorRef.current = null;
+    if (!host || !surface) return;
+
+    if (pending) {
+      const hostRect = host.getBoundingClientRect();
+      const surfaceRect = surface.getBoundingClientRect();
+      if (surfaceRect.height > 0) {
+        const surfaceTopInScroll = surfaceRect.top - hostRect.top + host.scrollTop;
+        const nextTop =
+          surfaceTopInScroll + pending.fraction * surfaceRect.height - pending.anchorY;
+        host.scrollTop = Math.max(0, nextTop);
+      }
+    } else if (Math.abs(effectivePreviewZoom - prevZoom) >= 0.001 && host.scrollTop > 0) {
+      const anchorY = host.clientHeight * 0.25;
+      host.scrollTop = Math.max(
+        0,
+        (host.scrollTop + anchorY) * (effectivePreviewZoom / prevZoom) - anchorY
+      );
+    }
+  }, [effectivePreviewZoom]);
+
+  // Native non-passive wheel listener for smooth Word-style whole-page preview zoom (Ctrl + Wheel)
+  const hasLoadedDoc = Boolean(doc);
+  useEffect(() => {
+    const host = containerRef.current;
+    if (!hasLoadedDoc || viewMode === 'source' || !host) return;
+    const onWheel = (e: WheelEvent) => {
+      if (!(e.ctrlKey || e.metaKey)) {
+        previewWheelAccumRef.current = 0;
+        return;
+      }
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.deltaY === 0) return;
+
+      if (Math.abs(e.deltaY) >= 40) {
+        previewWheelAccumRef.current = 0;
+        stepPreviewZoom(e.deltaY < 0 ? 0.1 : -0.1, e.clientY);
+      } else {
+        previewWheelAccumRef.current += e.deltaY;
+        if (Math.abs(previewWheelAccumRef.current) >= 24) {
+          const dir = previewWheelAccumRef.current < 0 ? 1 : -1;
+          previewWheelAccumRef.current = 0;
+          stepPreviewZoom(dir * 0.05, e.clientY);
+        }
+      }
+    };
+    host.addEventListener('wheel', onWheel, { passive: false });
+    return () => {
+      host.removeEventListener('wheel', onWheel);
+    };
+  }, [hasLoadedDoc, viewMode, stepPreviewZoom]);
+
+  const effectiveBaseWidthPx =
     viewMode === 'split'
-      ? 'max-w-none'
-      : contentWidth === 'narrow'
-        ? 'max-w-3xl'
-        : contentWidth === 'comfortable'
-          ? 'max-w-4xl'
-          : 'max-w-none';
+      ? null
+      : effectiveCustomWidthPx !== null
+        ? effectiveCustomWidthPx
+        : MARKDOWN_WIDTH_PRESETS_PX[effectiveContentWidth];
+
+  const scaledOuterMaxWidthCss =
+    effectiveBaseWidthPx === null
+      ? 'none'
+      : `${Math.round(effectiveBaseWidthPx * effectivePreviewZoom)}px`;
+
+  const horizontalPaddingPx =
+    viewMode === 'split' ? Math.min(effectiveMarginPx, 24) : effectiveMarginPx;
+
+  const activeLayoutPreset: 'narrow' | 'comfortable' | 'wide1280' | 'full' | 'custom' =
+    effectiveCustomWidthPx !== null
+      ? effectiveCustomWidthPx === MARKDOWN_WIDE_PRESET_PX
+        ? 'wide1280'
+        : 'custom'
+      : effectiveContentWidth === 'narrow'
+        ? 'narrow'
+        : effectiveContentWidth === 'wide'
+          ? 'full'
+          : 'comfortable';
+
+  const layoutButtonLabel =
+    activeLayoutPreset === 'narrow'
+      ? '窄版'
+      : activeLayoutPreset === 'comfortable'
+        ? '适中'
+        : activeLayoutPreset === 'wide1280'
+          ? '宽版'
+          : activeLayoutPreset === 'full'
+            ? '铺满'
+            : `${effectiveCustomWidthPx}px`;
 
   if (error) {
     return (
@@ -1339,7 +2027,7 @@ export const MarkdownPane: React.FC<MarkdownPaneProps> = ({
       {/* Always-Visible Sticky Top Toolbar (Never Scrolls Away!) */}
       <div
         data-md-sticky-toolbar="true"
-        className="px-3 py-1.5 border-b flex items-center justify-between gap-2 text-xs shrink-0 select-none dp-no-print"
+        className="px-3 py-1.5 border-b flex items-center justify-between gap-2 text-xs shrink-0 select-none relative z-20 dp-no-print"
         style={{
           backgroundColor: 'var(--dp-sidebar)',
           borderColor: 'var(--dp-border)',
@@ -1436,8 +2124,218 @@ export const MarkdownPane: React.FC<MarkdownPaneProps> = ({
           </button>
         </div>
 
-        {/* Right: Save, Auto-Save Toggle, Find, Copy, Print, Refresh */}
+        {/* Right: Preview Layout/Zoom, Save, Auto-Save Toggle, Find, Copy, Print, Refresh */}
         <div className="flex items-center gap-1 shrink-0">
+          {viewMode === 'preview' && (
+            <div ref={layoutPopoverRef} className="relative">
+              <button
+                type="button"
+                data-md-layout-btn="true"
+                onClick={() => setLayoutPopoverOpen((v) => !v)}
+                title="调整 Markdown 页面版宽与左右边距"
+                aria-label="调整页面版宽与左右边距"
+                className="flex items-center gap-1 px-2 py-1 rounded-md border text-[11px] font-medium hover:opacity-85 transition"
+                style={{
+                  backgroundColor: layoutPopoverOpen
+                    ? 'var(--dp-accent-soft)'
+                    : 'var(--dp-surface)',
+                  borderColor: layoutPopoverOpen
+                    ? 'var(--dp-accent)'
+                    : 'var(--dp-border-strong)',
+                  color: layoutPopoverOpen
+                    ? 'var(--dp-accent)'
+                    : 'var(--dp-text-secondary)',
+                }}
+              >
+                <MoveHorizontal className="w-3.5 h-3.5" />
+                <span className="hidden xl:inline">{layoutButtonLabel}</span>
+              </button>
+
+              {layoutPopoverOpen && (
+                <div
+                  data-md-layout-popover="true"
+                  className="absolute right-0 top-full mt-1.5 w-72 rounded-xl border shadow-xl p-3 space-y-3 z-40"
+                  style={{
+                    backgroundColor: 'var(--dp-elevated)',
+                    borderColor: 'var(--dp-border-strong)',
+                    color: 'var(--dp-text)',
+                  }}
+                >
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-bold">页面版宽与左右边距</span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCustomWidthPxSafe(null);
+                        setContentWidthSafe('comfortable');
+                        setMarginPxSafe(DEFAULT_MARKDOWN_MARGIN_PX);
+                      }}
+                      className="inline-flex items-center gap-1 text-[11px] hover:underline"
+                      style={{ color: 'var(--dp-accent)' }}
+                    >
+                      <RotateCcw className="w-3 h-3" />
+                      恢复默认
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-4 gap-1">
+                    {(
+                      [
+                        ['narrow', '窄版'],
+                        ['comfortable', '适中'],
+                        ['wide1280', '宽版'],
+                        ['full', '铺满'],
+                      ] as const
+                    ).map(([id, label]) => (
+                      <button
+                        key={id}
+                        type="button"
+                        data-md-width-preset={id}
+                        onClick={() => selectLayoutPreset(id)}
+                        className={`py-1 rounded-md border text-[11px] font-medium transition ${
+                          activeLayoutPreset === id
+                            ? 'bg-blue-600 text-white border-blue-600'
+                            : 'hover:opacity-85'
+                        }`}
+                        style={
+                          activeLayoutPreset === id
+                            ? undefined
+                            : {
+                                backgroundColor: 'var(--dp-surface)',
+                                borderColor: 'var(--dp-border-strong)',
+                                color: 'var(--dp-text-secondary)',
+                              }
+                        }
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between text-[11px]">
+                      <span style={{ color: 'var(--dp-text-secondary)' }}>
+                        版心最大宽度
+                      </span>
+                      <span className="font-mono font-semibold">
+                        {effectiveBaseWidthPx === null
+                          ? '全宽铺满'
+                          : `${effectiveBaseWidthPx}px`}
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      aria-label="版心最大宽度"
+                      min={MIN_MARKDOWN_WIDTH_PX}
+                      max={MAX_MARKDOWN_WIDTH_PX}
+                      step={20}
+                      value={effectiveBaseWidthPx ?? MAX_MARKDOWN_WIDTH_PX}
+                      onChange={(e) => {
+                        const val = Number(e.target.value);
+                        setCustomWidthPxSafe(val);
+                      }}
+                      className="w-full accent-blue-600"
+                    />
+                  </div>
+
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between text-[11px]">
+                      <span style={{ color: 'var(--dp-text-secondary)' }}>
+                        左右安全边距
+                      </span>
+                      <span className="font-mono font-semibold">
+                        {effectiveMarginPx}px
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      aria-label="左右安全边距"
+                      min={MIN_MARKDOWN_MARGIN_PX}
+                      max={MAX_MARKDOWN_MARGIN_PX}
+                      step={4}
+                      value={effectiveMarginPx}
+                      onChange={(e) => setMarginPxSafe(Number(e.target.value))}
+                      className="w-full accent-blue-600"
+                    />
+                  </div>
+
+                  <p
+                    className="text-[10.5px] leading-relaxed pt-1 border-t"
+                    style={{
+                      color: 'var(--dp-text-muted)',
+                      borderColor: 'var(--dp-border)',
+                    }}
+                  >
+                    提示：按住 Ctrl + 滚轮可像 Word 一样整体缩放正文、公式与图片；单击图片可独立大图检视。
+                  </p>
+                </div>
+              )}
+            </div>
+          )}
+
+          {showPreview && (
+            <div
+              data-md-zoom-controls="true"
+              className="hidden md:flex items-center rounded-md border px-0.5 py-0.5"
+              style={{
+                backgroundColor: 'var(--dp-surface)',
+                borderColor: 'var(--dp-border-strong)',
+              }}
+              title="按住 Ctrl + 滚轮整体缩放预览（像 Word 一样），点击百分比重置为 100%"
+            >
+              <button
+                type="button"
+                aria-label="缩小预览"
+                onClick={() => stepPreviewZoom(-0.1)}
+                title="缩小预览 (Ctrl + 滚轮向下)"
+                className="p-0.5 rounded hover:opacity-75 transition"
+              >
+                <Minus className="w-3 h-3" />
+              </button>
+              <button
+                type="button"
+                data-md-zoom-reset="true"
+                onClick={resetPreviewZoom}
+                title="点击重置预览缩放为 100%"
+                className="px-1 font-mono text-[11px] tabular-nums min-w-[40px] text-center hover:opacity-80"
+              >
+                {Math.round(effectivePreviewZoom * 100)}%
+              </button>
+              <button
+                type="button"
+                aria-label="放大预览"
+                onClick={() => stepPreviewZoom(0.1)}
+                title="放大预览 (Ctrl + 滚轮向上)"
+                className="p-0.5 rounded hover:opacity-75 transition"
+              >
+                <Plus className="w-3 h-3" />
+              </button>
+            </div>
+          )}
+
+          {viewMode === 'preview' && (
+            <button
+              type="button"
+              data-md-quick-insert-image="true"
+              disabled={isInsertingImage}
+              onClick={() => {
+                updateViewMode('split');
+                void handlePickLocalImages();
+              }}
+              title="插入图片（自动切换到分屏编辑并选择图片）"
+              aria-label="插入图片"
+              className="flex items-center gap-1 px-2 py-1 rounded-md border text-[11px] font-medium hover:opacity-85 transition"
+              style={{
+                backgroundColor: 'var(--dp-surface)',
+                borderColor: 'var(--dp-border-strong)',
+                color: 'var(--dp-text-secondary)',
+              }}
+            >
+              <ImagePlus className="w-3.5 h-3.5" />
+              <span className="hidden xl:inline">插图</span>
+            </button>
+          )}
+
           <button
             type="button"
             data-md-save-btn="true"
@@ -1477,7 +2375,7 @@ export const MarkdownPane: React.FC<MarkdownPaneProps> = ({
                   ? '自动保存已开启：编辑停顿 1 秒后自动写入原生 .md 文件'
                   : '点击开启自动保存（停顿 1 秒后自动写入原生 .md 文件）'
               }
-              className="hidden lg:inline-flex items-center gap-1 px-2 py-1 rounded-md border text-[11px] font-medium transition"
+              className="hidden xl:inline-flex items-center gap-1 px-2 py-1 rounded-md border text-[11px] font-medium transition"
               style={{
                 backgroundColor: autoSave
                   ? 'rgba(16, 185, 129, 0.12)'
@@ -1580,257 +2478,491 @@ export const MarkdownPane: React.FC<MarkdownPaneProps> = ({
 
       {/* Compact Markdown Formatting Bar (visible in 编辑 & 分屏 modes) */}
       {showEditor && (
-        <div
-          data-md-format-bar="true"
-          className="px-3 py-1 border-b flex items-center justify-between gap-2 text-xs shrink-0 overflow-x-auto select-none dp-no-print"
-          style={{
-            backgroundColor: 'var(--dp-surface)',
-            borderColor: 'var(--dp-border)',
-            color: 'var(--dp-text-secondary)',
-          }}
-        >
-          <div className="flex items-center gap-0.5 shrink-0">
-            <button
-              type="button"
-              onClick={() => editorRef.current?.undo()}
-              title="撤销 (Ctrl+Z)"
-              className="p-1 rounded hover:bg-black/5 dark:hover:bg-white/10 transition"
-            >
-              <Undo2 className="w-3.5 h-3.5" />
-            </button>
-            <button
-              type="button"
-              onClick={() => editorRef.current?.redo()}
-              title="重做 (Ctrl+Y)"
-              className="p-1 rounded hover:bg-black/5 dark:hover:bg-white/10 transition"
-            >
-              <Redo2 className="w-3.5 h-3.5" />
-            </button>
-            <button
-              type="button"
-              onClick={() => editorRef.current?.openSearch()}
-              title="在源码中查找与替换 (Ctrl+F)"
-              className="p-1 rounded hover:bg-black/5 dark:hover:bg-white/10 transition"
-            >
-              <Search className="w-3.5 h-3.5" />
-            </button>
-
-            <span
-              className="w-px h-3.5 mx-1.5"
-              style={{ backgroundColor: 'var(--dp-border-strong)' }}
-            />
-
-            <button
-              type="button"
-              onClick={() => editorRef.current?.toggleLinePrefix('# ')}
-              title="一级标题 (# )"
-              className="p-1 rounded hover:bg-black/5 dark:hover:bg-white/10 transition"
-            >
-              <Heading1 className="w-3.5 h-3.5" />
-            </button>
-            <button
-              type="button"
-              onClick={() => editorRef.current?.toggleLinePrefix('## ')}
-              title="二级标题 (## )"
-              className="p-1 rounded hover:bg-black/5 dark:hover:bg-white/10 transition"
-            >
-              <Heading2 className="w-3.5 h-3.5" />
-            </button>
-            <button
-              type="button"
-              onClick={() => editorRef.current?.toggleLinePrefix('### ')}
-              title="三级标题 (### )"
-              className="p-1 rounded hover:bg-black/5 dark:hover:bg-white/10 transition"
-            >
-              <Heading3 className="w-3.5 h-3.5" />
-            </button>
-
-            <span
-              className="w-px h-3.5 mx-1.5"
-              style={{ backgroundColor: 'var(--dp-border-strong)' }}
-            />
-
-            <button
-              type="button"
-              onClick={() =>
-                editorRef.current?.wrapSelection('**', '**', '加粗文字')
-              }
-              title="加粗 (**text**)"
-              className="p-1 rounded hover:bg-black/5 dark:hover:bg-white/10 transition"
-            >
-              <Bold className="w-3.5 h-3.5" />
-            </button>
-            <button
-              type="button"
-              onClick={() =>
-                editorRef.current?.wrapSelection('*', '*', '斜体文字')
-              }
-              title="斜体 (*text*)"
-              className="p-1 rounded hover:bg-black/5 dark:hover:bg-white/10 transition"
-            >
-              <Italic className="w-3.5 h-3.5" />
-            </button>
-            <button
-              type="button"
-              onClick={() =>
-                editorRef.current?.wrapSelection('~~', '~~', '删除线')
-              }
-              title="删除线 (~~text~~)"
-              className="p-1 rounded hover:bg-black/5 dark:hover:bg-white/10 transition"
-            >
-              <Strikethrough className="w-3.5 h-3.5" />
-            </button>
-            <button
-              type="button"
-              onClick={() => editorRef.current?.wrapSelection('`', '`', 'code')}
-              title="行内代码 (`code`)"
-              className="p-1 rounded hover:bg-black/5 dark:hover:bg-white/10 transition"
-            >
-              <Code className="w-3.5 h-3.5" />
-            </button>
-
-            <span
-              className="w-px h-3.5 mx-1.5"
-              style={{ backgroundColor: 'var(--dp-border-strong)' }}
-            />
-
-            <button
-              type="button"
-              onClick={() => editorRef.current?.toggleLinePrefix('> ')}
-              title="引用块 (> )"
-              className="p-1 rounded hover:bg-black/5 dark:hover:bg-white/10 transition"
-            >
-              <Quote className="w-3.5 h-3.5" />
-            </button>
-            <button
-              type="button"
-              onClick={() => editorRef.current?.toggleLinePrefix('- ')}
-              title="无序列表 (- )"
-              className="p-1 rounded hover:bg-black/5 dark:hover:bg-white/10 transition"
-            >
-              <List className="w-3.5 h-3.5" />
-            </button>
-            <button
-              type="button"
-              onClick={() => editorRef.current?.toggleLinePrefix('1. ')}
-              title="有序列表 (1. )"
-              className="p-1 rounded hover:bg-black/5 dark:hover:bg-white/10 transition"
-            >
-              <ListOrdered className="w-3.5 h-3.5" />
-            </button>
-            <button
-              type="button"
-              onClick={() => editorRef.current?.toggleLinePrefix('- [ ] ')}
-              title="任务列表 (- [ ] )"
-              className="p-1 rounded hover:bg-black/5 dark:hover:bg-white/10 transition"
-            >
-              <ListChecks className="w-3.5 h-3.5" />
-            </button>
-
-            <span
-              className="w-px h-3.5 mx-1.5"
-              style={{ backgroundColor: 'var(--dp-border-strong)' }}
-            />
-
-            <button
-              type="button"
-              onClick={() =>
-                editorRef.current?.insertSnippet('\n```python\n\n```\n', 11)
-              }
-              title="插入代码块"
-              className="p-1 rounded hover:bg-black/5 dark:hover:bg-white/10 transition"
-            >
-              <FileCode2 className="w-3.5 h-3.5" />
-            </button>
-            <button
-              type="button"
-              onClick={() =>
-                editorRef.current?.insertSnippet(
-                  '\n| 列 1 | 列 2 | 列 3 |\n| --- | --- | --- |\n| 内容 | 内容 | 内容 |\n'
-                )
-              }
-              title="插入 Markdown 表格"
-              className="p-1 rounded hover:bg-black/5 dark:hover:bg-white/10 transition"
-            >
-              <Table2 className="w-3.5 h-3.5" />
-            </button>
-            <button
-              type="button"
-              onClick={() =>
-                editorRef.current?.wrapSelection('$$\n', '\n$$', 'E = mc^2')
-              }
-              title="插入 LaTeX 公式块 ($$...$$)"
-              className="p-1 rounded hover:bg-black/5 dark:hover:bg-white/10 transition"
-            >
-              <Sigma className="w-3.5 h-3.5" />
-            </button>
-            <button
-              type="button"
-              onClick={() =>
-                editorRef.current?.wrapSelection('[', '](https://)', '链接文字')
-              }
-              title="插入链接"
-              className="p-1 rounded hover:bg-black/5 dark:hover:bg-white/10 transition"
-            >
-              <Link2 className="w-3.5 h-3.5" />
-            </button>
-            <button
-              type="button"
-              onClick={() => editorRef.current?.insertSnippet('\n---\n')}
-              title="插入分割线"
-              className="p-1 rounded hover:bg-black/5 dark:hover:bg-white/10 transition"
-            >
-              <Minus className="w-3.5 h-3.5" />
-            </button>
-          </div>
-
-          <div className="flex items-center gap-1 shrink-0">
-            <button
-              type="button"
-              onClick={() => setWordWrap((w) => !w)}
-              title="切换长行自动换行 (Alt+Z)"
-              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] transition"
-              style={{
-                backgroundColor: wordWrap
-                  ? 'var(--dp-accent-soft)'
-                  : 'transparent',
-                color: wordWrap
-                  ? 'var(--dp-accent)'
-                  : 'var(--dp-text-muted)',
-              }}
-            >
-              <WrapText className="w-3 h-3" />
-              <span className="hidden md:inline">换行</span>
-            </button>
-
-            {viewMode === 'split' && (
+        <div className="relative shrink-0 z-20 dp-no-print">
+          <div
+            data-md-format-bar="true"
+            className="px-3 py-1 border-b flex items-center justify-between gap-2 text-xs overflow-x-auto select-none"
+            style={{
+              backgroundColor: 'var(--dp-surface)',
+              borderColor: 'var(--dp-border)',
+              color: 'var(--dp-text-secondary)',
+            }}
+          >
+            <div className="flex items-center gap-0.5 shrink-0">
               <button
                 type="button"
-                onClick={() => setSyncScroll((s) => !s)}
-                title={
-                  syncScroll
-                    ? '左右同步滚动已开启（点击关闭）'
-                    : '点击开启左右同步滚动'
+                onClick={() => editorRef.current?.undo()}
+                title="撤销 (Ctrl+Z)"
+                className="p-1 rounded hover:bg-black/5 dark:hover:bg-white/10 transition"
+              >
+                <Undo2 className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => editorRef.current?.redo()}
+                title="重做 (Ctrl+Y)"
+                className="p-1 rounded hover:bg-black/5 dark:hover:bg-white/10 transition"
+              >
+                <Redo2 className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => editorRef.current?.openSearch()}
+                title="在源码中查找与替换 (Ctrl+F)"
+                className="p-1 rounded hover:bg-black/5 dark:hover:bg-white/10 transition"
+              >
+                <Search className="w-3.5 h-3.5" />
+              </button>
+
+              <span
+                className="w-px h-3.5 mx-1.5"
+                style={{ backgroundColor: 'var(--dp-border-strong)' }}
+              />
+
+              <button
+                type="button"
+                onClick={() => editorRef.current?.toggleLinePrefix('# ')}
+                title="一级标题 (# )"
+                className="p-1 rounded hover:bg-black/5 dark:hover:bg-white/10 transition"
+              >
+                <Heading1 className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => editorRef.current?.toggleLinePrefix('## ')}
+                title="二级标题 (## )"
+                className="p-1 rounded hover:bg-black/5 dark:hover:bg-white/10 transition"
+              >
+                <Heading2 className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => editorRef.current?.toggleLinePrefix('### ')}
+                title="三级标题 (### )"
+                className="p-1 rounded hover:bg-black/5 dark:hover:bg-white/10 transition"
+              >
+                <Heading3 className="w-3.5 h-3.5" />
+              </button>
+
+              <span
+                className="w-px h-3.5 mx-1.5"
+                style={{ backgroundColor: 'var(--dp-border-strong)' }}
+              />
+
+              <button
+                type="button"
+                onClick={() =>
+                  editorRef.current?.wrapSelection('**', '**', '加粗文字')
                 }
+                title="加粗 (**text**)"
+                className="p-1 rounded hover:bg-black/5 dark:hover:bg-white/10 transition"
+              >
+                <Bold className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  editorRef.current?.wrapSelection('*', '*', '斜体文字')
+                }
+                title="斜体 (*text*)"
+                className="p-1 rounded hover:bg-black/5 dark:hover:bg-white/10 transition"
+              >
+                <Italic className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  editorRef.current?.wrapSelection('~~', '~~', '删除线')
+                }
+                title="删除线 (~~text~~)"
+                className="p-1 rounded hover:bg-black/5 dark:hover:bg-white/10 transition"
+              >
+                <Strikethrough className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => editorRef.current?.wrapSelection('`', '`', 'code')}
+                title="行内代码 (`code`)"
+                className="p-1 rounded hover:bg-black/5 dark:hover:bg-white/10 transition"
+              >
+                <Code className="w-3.5 h-3.5" />
+              </button>
+
+              <span
+                className="w-px h-3.5 mx-1.5"
+                style={{ backgroundColor: 'var(--dp-border-strong)' }}
+              />
+
+              <button
+                type="button"
+                onClick={() => editorRef.current?.toggleLinePrefix('> ')}
+                title="引用块 (> )"
+                className="p-1 rounded hover:bg-black/5 dark:hover:bg-white/10 transition"
+              >
+                <Quote className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => editorRef.current?.toggleLinePrefix('- ')}
+                title="无序列表 (- )"
+                className="p-1 rounded hover:bg-black/5 dark:hover:bg-white/10 transition"
+              >
+                <List className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => editorRef.current?.toggleLinePrefix('1. ')}
+                title="有序列表 (1. )"
+                className="p-1 rounded hover:bg-black/5 dark:hover:bg-white/10 transition"
+              >
+                <ListOrdered className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => editorRef.current?.toggleLinePrefix('- [ ] ')}
+                title="任务列表 (- [ ] )"
+                className="p-1 rounded hover:bg-black/5 dark:hover:bg-white/10 transition"
+              >
+                <ListChecks className="w-3.5 h-3.5" />
+              </button>
+
+              <span
+                className="w-px h-3.5 mx-1.5"
+                style={{ backgroundColor: 'var(--dp-border-strong)' }}
+              />
+
+              <button
+                ref={imageTriggerRef}
+                type="button"
+                data-md-insert-image-btn="true"
+                disabled={isInsertingImage}
+                onClick={() => setImagePopoverOpen((v) => !v)}
+                title="插入图片（支持本机多选、Ctrl+V 粘贴截图、拖入图片或网络链接）"
+                aria-label="插入图片"
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[11px] font-semibold transition mr-1 hover:opacity-90"
+                style={{
+                  backgroundColor: imagePopoverOpen
+                    ? 'var(--dp-accent)'
+                    : 'var(--dp-accent-soft)',
+                  borderColor: 'var(--dp-accent)',
+                  color: imagePopoverOpen ? '#ffffff' : 'var(--dp-accent)',
+                }}
+              >
+                {isInsertingImage ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <ImagePlus className="w-3.5 h-3.5" />
+                )}
+                <span>插入图片</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() =>
+                  editorRef.current?.insertSnippet('\n```python\n\n```\n', 11)
+                }
+                title="插入代码块"
+                className="p-1 rounded hover:bg-black/5 dark:hover:bg-white/10 transition"
+              >
+                <FileCode2 className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  editorRef.current?.insertSnippet(
+                    '\n| 列 1 | 列 2 | 列 3 |\n| --- | --- | --- |\n| 内容 | 内容 | 内容 |\n'
+                  )
+                }
+                title="插入 Markdown 表格"
+                className="p-1 rounded hover:bg-black/5 dark:hover:bg-white/10 transition"
+              >
+                <Table2 className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  editorRef.current?.wrapSelection('$$\n', '\n$$', 'E = mc^2')
+                }
+                title="插入 LaTeX 公式块 ($$...$$)"
+                className="p-1 rounded hover:bg-black/5 dark:hover:bg-white/10 transition"
+              >
+                <Sigma className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  editorRef.current?.wrapSelection('[', '](https://)', '链接文字')
+                }
+                title="插入链接"
+                className="p-1 rounded hover:bg-black/5 dark:hover:bg-white/10 transition"
+              >
+                <Link2 className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => editorRef.current?.insertSnippet('\n---\n')}
+                title="插入分割线"
+                className="p-1 rounded hover:bg-black/5 dark:hover:bg-white/10 transition"
+              >
+                <Minus className="w-3.5 h-3.5" />
+              </button>
+            </div>
+
+            <div className="flex items-center gap-1 shrink-0">
+              <button
+                type="button"
+                onClick={() => setWordWrap((w) => !w)}
+                title="切换长行自动换行 (Alt+Z)"
                 className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] transition"
                 style={{
-                  backgroundColor: syncScroll
+                  backgroundColor: wordWrap
                     ? 'var(--dp-accent-soft)'
                     : 'transparent',
-                  color: syncScroll
+                  color: wordWrap
                     ? 'var(--dp-accent)'
                     : 'var(--dp-text-muted)',
                 }}
               >
-                {syncScroll ? (
-                  <Link2 className="w-3 h-3" />
-                ) : (
-                  <Link2Off className="w-3 h-3" />
-                )}
-                <span className="hidden md:inline">同步滚动</span>
+                <WrapText className="w-3 h-3" />
+                <span className="hidden md:inline">换行</span>
               </button>
-            )}
+
+              {viewMode === 'split' && (
+                <button
+                  type="button"
+                  onClick={() => setSyncScroll((s) => !s)}
+                  title={
+                    syncScroll
+                      ? '左右同步滚动已开启（点击关闭）'
+                      : '点击开启左右同步滚动'
+                  }
+                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] transition"
+                  style={{
+                    backgroundColor: syncScroll
+                      ? 'var(--dp-accent-soft)'
+                      : 'transparent',
+                    color: syncScroll
+                      ? 'var(--dp-accent)'
+                      : 'var(--dp-text-muted)',
+                  }}
+                >
+                  {syncScroll ? (
+                    <Link2 className="w-3 h-3" />
+                  ) : (
+                    <Link2Off className="w-3 h-3" />
+                  )}
+                  <span className="hidden md:inline">同步滚动</span>
+                </button>
+              )}
+            </div>
           </div>
+
+          {/* Unclipped Word-style Insert Image Popover */}
+          {imagePopoverOpen && (
+            <div
+              ref={imagePopoverRef}
+              data-md-image-popover="true"
+              className="absolute left-3 top-full mt-1.5 w-80 max-w-[calc(100%-24px)] rounded-xl border shadow-xl p-3 space-y-2.5 z-40 text-xs"
+              style={{
+                backgroundColor: 'var(--dp-elevated)',
+                borderColor: 'var(--dp-border-strong)',
+                color: 'var(--dp-text)',
+              }}
+            >
+              <div className="flex items-center justify-between">
+                <span className="font-bold flex items-center gap-1.5">
+                  <ImagePlus className="w-3.5 h-3.5" style={{ color: 'var(--dp-accent)' }} />
+                  插入图片到文档
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setImagePopoverOpen(false)}
+                  className="p-0.5 rounded hover:bg-black/5 dark:hover:bg-white/10"
+                  aria-label="关闭插入图片菜单"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+
+              <div className="grid grid-cols-2 gap-1.5">
+                <button
+                  type="button"
+                  data-md-pick-local-images="true"
+                  onClick={() => void handlePickLocalImages()}
+                  className="flex flex-col items-start gap-1 p-2.5 rounded-lg border text-left transition hover:border-blue-500"
+                  style={{
+                    backgroundColor: 'var(--dp-surface)',
+                    borderColor: 'var(--dp-border-strong)',
+                  }}
+                >
+                  <FolderOpen className="w-4 h-4" style={{ color: 'var(--dp-accent)' }} />
+                  <span className="font-semibold text-[11.5px]">从本机选择图片</span>
+                  <span className="text-[10.5px]" style={{ color: 'var(--dp-text-muted)' }}>
+                    支持一次多选插入
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  data-md-paste-clipboard-image="true"
+                  onClick={() => void handlePasteClipboardImage(false)}
+                  className="flex flex-col items-start gap-1 p-2.5 rounded-lg border text-left transition hover:border-blue-500"
+                  style={{
+                    backgroundColor: 'var(--dp-surface)',
+                    borderColor: 'var(--dp-border-strong)',
+                  }}
+                >
+                  <Clipboard className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+                  <span className="font-semibold text-[11.5px]">粘贴剪贴板图片</span>
+                  <span className="text-[10.5px]" style={{ color: 'var(--dp-text-muted)' }}>
+                    截图后也可直接 Ctrl+V
+                  </span>
+                </button>
+              </div>
+
+              {/* Inline Image URL input */}
+              <div
+                className="pt-2 border-t space-y-1.5"
+                style={{ borderColor: 'var(--dp-border)' }}
+              >
+                <div
+                  className="text-[11px] font-medium flex items-center gap-1"
+                  style={{ color: 'var(--dp-text-secondary)' }}
+                >
+                  <Globe className="w-3 h-3" />
+                  <span>插入网络图片或路径链接</span>
+                </div>
+                <div className="flex gap-1.5">
+                  <input
+                    type="text"
+                    aria-label="图片链接地址"
+                    value={imageUrlDraft}
+                    onChange={(e) => setImageUrlDraft(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        handleInsertImageUrl();
+                      }
+                    }}
+                    placeholder="https://... 或 ./images/fig.png"
+                    className="flex-1 min-w-0 px-2 py-1 rounded-md border text-[11.5px] outline-none focus:border-blue-500"
+                    style={{
+                      backgroundColor: 'var(--dp-surface)',
+                      borderColor: 'var(--dp-border-strong)',
+                      color: 'var(--dp-text)',
+                    }}
+                  />
+                  <button
+                    type="button"
+                    data-md-insert-url-submit="true"
+                    disabled={!imageUrlDraft.trim()}
+                    onClick={handleInsertImageUrl}
+                    className="px-2.5 py-1 rounded-md bg-blue-600 hover:bg-blue-700 disabled:opacity-40 text-white font-semibold text-[11px] shrink-0 transition"
+                  >
+                    插入
+                  </button>
+                </div>
+                <input
+                  type="text"
+                  aria-label="图片说明文字"
+                  value={imageAltDraft}
+                  onChange={(e) => setImageAltDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && imageUrlDraft.trim()) {
+                      e.preventDefault();
+                      handleInsertImageUrl();
+                    }
+                  }}
+                  placeholder="图注说明（可选，例如：图 1 模型架构）"
+                  className="w-full px-2 py-1 rounded-md border text-[11px] outline-none focus:border-blue-500"
+                  style={{
+                    backgroundColor: 'var(--dp-surface)',
+                    borderColor: 'var(--dp-border-strong)',
+                    color: 'var(--dp-text)',
+                  }}
+                />
+              </div>
+
+              {/* Local Image Storage Policy */}
+              <div
+                className="pt-2 border-t space-y-1.5"
+                style={{ borderColor: 'var(--dp-border)' }}
+              >
+                <div
+                  className="text-[11px] font-medium"
+                  style={{ color: 'var(--dp-text-secondary)' }}
+                >
+                  本地图片存放方式
+                </div>
+                <div className="grid grid-cols-2 gap-1">
+                  <button
+                    type="button"
+                    data-md-image-mode="smart"
+                    onClick={() => updateImageCopyMode('smart')}
+                    className={`px-2 py-1 rounded-md border text-[10.5px] font-medium transition ${
+                      imageCopyMode !== 'relative_only'
+                        ? 'bg-blue-600 text-white border-blue-600'
+                        : 'hover:opacity-85'
+                    }`}
+                    style={
+                      imageCopyMode !== 'relative_only'
+                        ? undefined
+                        : {
+                            backgroundColor: 'var(--dp-surface)',
+                            borderColor: 'var(--dp-border-strong)',
+                            color: 'var(--dp-text-secondary)',
+                          }
+                    }
+                  >
+                    自动归集 images/
+                  </button>
+                  <button
+                    type="button"
+                    data-md-image-mode="relative_only"
+                    onClick={() => updateImageCopyMode('relative_only')}
+                    className={`px-2 py-1 rounded-md border text-[10.5px] font-medium transition ${
+                      imageCopyMode === 'relative_only'
+                        ? 'bg-blue-600 text-white border-blue-600'
+                        : 'hover:opacity-85'
+                    }`}
+                    style={
+                      imageCopyMode === 'relative_only'
+                        ? undefined
+                        : {
+                            backgroundColor: 'var(--dp-surface)',
+                            borderColor: 'var(--dp-border-strong)',
+                            color: 'var(--dp-text-secondary)',
+                          }
+                    }
+                  >
+                    直接引用相对路径
+                  </button>
+                </div>
+                <p
+                  className="text-[10.5px] leading-relaxed"
+                  style={{ color: 'var(--dp-text-muted)' }}
+                >
+                  编辑时可直接按 <b>Ctrl+V</b> 粘贴截图，或从资源管理器 / 左侧目录树拖拽图片进来；文档内已有子目录图片自动复用相对路径不重复拷贝。
+                </p>
+              </div>
+            </div>
+          )}
+
+          {/* Browser-mode fallback hidden file input */}
+          <input
+            ref={hiddenImageInputRef}
+            type="file"
+            accept="image/*"
+            multiple
+            className="hidden"
+            onChange={(e) => {
+              const selected = Array.from(e.target.files ?? []);
+              e.target.value = '';
+              if (selected.length > 0) {
+                void handleInsertImageBlobs(selected);
+              }
+            }}
+          />
         </div>
       )}
 
@@ -1897,6 +3029,41 @@ export const MarkdownPane: React.FC<MarkdownPaneProps> = ({
         {/* Native Markdown Source Editor Pane */}
         {showEditor && (
           <div
+            data-md-editor-dropzone="true"
+            onDragOver={(e) => {
+              const types = Array.from(e.dataTransfer?.types ?? []);
+              if (
+                types.includes(PRISM_SIDEBAR_FILE_MIME) ||
+                types.includes('Files')
+              ) {
+                e.preventDefault();
+                if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+                setEditorDragActive(true);
+              }
+            }}
+            onDragLeave={(e) => {
+              if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                setEditorDragActive(false);
+              }
+            }}
+            onDrop={(e) => {
+              setEditorDragActive(false);
+              if (e.defaultPrevented) return;
+              const sidebarItem = parseSidebarDraggedFile(e.dataTransfer);
+              if (
+                sidebarItem &&
+                (sidebarItem.kind === 'image' || isImageFilePath(sidebarItem.path))
+              ) {
+                e.preventDefault();
+                void handleInsertLocalImagePaths([sidebarItem.path]);
+                return;
+              }
+              const files = extractImageFilesFromDataTransfer(e.dataTransfer);
+              if (files.length > 0) {
+                e.preventDefault();
+                void handleInsertImageBlobs(files);
+              }
+            }}
             style={
               viewMode === 'split'
                 ? { width: `${(splitRatio * 100).toFixed(2)}%` }
@@ -1904,8 +3071,16 @@ export const MarkdownPane: React.FC<MarkdownPaneProps> = ({
             }
             className={`${
               viewMode === 'split' ? 'shrink-0' : 'flex-1'
-            } h-full min-w-0 overflow-hidden flex flex-col`}
+            } h-full min-w-0 overflow-hidden flex flex-col relative`}
           >
+            {editorDragActive && (
+              <div className="absolute inset-2 z-30 rounded-xl border-2 border-dashed border-blue-500 bg-blue-500/10 backdrop-blur-[1px] pointer-events-none flex items-center justify-center">
+                <div className="px-4 py-2 rounded-lg bg-slate-900/90 text-white text-xs font-semibold shadow-lg flex items-center gap-2">
+                  <ImagePlus className="w-4 h-4 text-sky-400" />
+                  <span>松开即可将图片插入当前 Markdown 光标处</span>
+                </div>
+              </div>
+            )}
             <Suspense
               fallback={
                 <div
@@ -1927,6 +3102,18 @@ export const MarkdownPane: React.FC<MarkdownPaneProps> = ({
                 onCursorStatusChange={onCursorStatusChange}
                 onScrollRatioChange={handleEditorScrollRatio}
                 onEditorReady={handleEditorReady}
+                onPasteImageFiles={(files) => void handleInsertImageBlobs(files)}
+                onPasteEmptyClipboardFallback={() =>
+                  void handlePasteClipboardImage(true)
+                }
+                onDropImageFiles={(files) => {
+                  setEditorDragActive(false);
+                  void handleInsertImageBlobs(files);
+                }}
+                onDropSidebarImagePath={(imgPath) => {
+                  setEditorDragActive(false);
+                  void handleInsertLocalImagePaths([imgPath]);
+                }}
               />
             </Suspense>
           </div>
@@ -2024,35 +3211,55 @@ export const MarkdownPane: React.FC<MarkdownPaneProps> = ({
 
             <div
               ref={containerRef}
+              data-md-preview-zoom-host="true"
               onScroll={handlePreviewScroll}
-              className="flex-1 overflow-y-auto px-6 sm:px-10 py-6 relative dp-print-scroll"
+              className="flex-1 overflow-auto py-6 relative dp-print-scroll"
+              style={{
+                paddingLeft: `${horizontalPaddingPx}px`,
+                paddingRight: `${horizontalPaddingPx}px`,
+              }}
             >
               <div
-                className={`${maxWidthClass} mx-auto`}
-                style={{ fontSize: `${fontSize}px` }}
+                data-md-zoom-outer="true"
+                className="dp-md-zoom-outer dp-scroll-beyond-end mx-auto w-full"
+                style={{ maxWidth: scaledOuterMaxWidthCss }}
               >
-                {draftContent.trim() ? (
-                  <MemoizedArticleBody
-                    html={rendered.html}
-                    onBodyClick={handleBodyClick}
-                  />
-                ) : (
-                  <div
-                    className="py-16 text-center text-sm space-y-2"
-                    style={{ color: 'var(--dp-text-muted)' }}
-                  >
-                    <div>当前 Markdown 文档为空</div>
-                    {viewMode === 'preview' && (
-                      <button
-                        type="button"
-                        onClick={() => updateViewMode('split')}
-                        className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-blue-600 text-white hover:bg-blue-700 transition"
-                      >
-                        进入分屏编辑
-                      </button>
-                    )}
-                  </div>
-                )}
+                <div
+                  ref={zoomSurfaceRef}
+                  data-md-zoom-surface="true"
+                  data-md-zoom={String(effectivePreviewZoom)}
+                  className="dp-md-zoom-surface w-full"
+                  style={
+                    {
+                      fontSize: `${fontSize}px`,
+                      zoom: effectivePreviewZoom,
+                      '--dp-md-zoom': String(effectivePreviewZoom),
+                    } as React.CSSProperties
+                  }
+                >
+                  {draftContent.trim() ? (
+                    <MemoizedArticleBody
+                      html={rendered.html}
+                      onBodyClick={handleBodyClick}
+                    />
+                  ) : (
+                    <div
+                      className="py-16 text-center text-sm space-y-2"
+                      style={{ color: 'var(--dp-text-muted)' }}
+                    >
+                      <div>当前 Markdown 文档为空</div>
+                      {viewMode === 'preview' && (
+                        <button
+                          type="button"
+                          onClick={() => updateViewMode('split')}
+                          className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-blue-600 text-white hover:bg-blue-700 transition"
+                        >
+                          进入分屏编辑
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
               </div>
             </div>
 
@@ -2078,63 +3285,142 @@ export const MarkdownPane: React.FC<MarkdownPaneProps> = ({
         )}
       </div>
 
-      {/* Zoomable Image Lightbox */}
-      {lightboxSrc && (
-        <div
-          data-lightbox-modal="true"
-          onClick={() => setLightboxSrc(null)}
-          onWheel={(e) => {
-            e.preventDefault();
-            const delta = e.deltaY < 0 ? 0.15 : -0.15;
-            setLightboxZoom((z) => Math.min(4.5, Math.max(0.3, z + delta)));
-          }}
-          className="fixed inset-0 z-50 bg-black/85 flex flex-col items-center justify-center p-6 dp-no-print"
-        >
+      {/* Zoomable Image Lightbox (uses true HiDPI pixel dimensions instead of blurry CSS transform: scale) */}
+      {lightboxSrc && (() => {
+        const dpr =
+          typeof window !== 'undefined' && window.devicePixelRatio > 0
+            ? window.devicePixelRatio
+            : 1;
+        const maxFitW =
+          typeof window !== 'undefined' ? Math.max(320, window.innerWidth - 72) : 1200;
+        const maxFitH =
+          typeof window !== 'undefined' ? Math.max(240, window.innerHeight - 130) : 760;
+        const fitScale = lightboxDims
+          ? Math.min(1, maxFitW / lightboxDims.w, maxFitH / lightboxDims.h) * dpr
+          : 1;
+        const stepLightbox = (factor: number) => {
+          setLightboxZoom((z) => {
+            const cur = z === 'fit' ? Math.max(0.15, fitScale) : z;
+            return Math.min(5, Math.max(0.15, Number((cur * factor).toFixed(3))));
+          });
+        };
+        const scaledCssW =
+          lightboxZoom !== 'fit' && lightboxDims
+            ? Math.max(24, Number(((lightboxDims.w * lightboxZoom) / dpr).toFixed(2)))
+            : undefined;
+        const scaledCssH =
+          lightboxZoom !== 'fit' && lightboxDims
+            ? Math.max(24, Number(((lightboxDims.h * lightboxZoom) / dpr).toFixed(2)))
+            : undefined;
+        const isStaticRaster = isStaticRasterImagePath(lightboxSrc);
+
+        return (
           <div
-            onClick={(e) => e.stopPropagation()}
-            className="flex items-center gap-2 mb-3 px-4 py-1.5 rounded-full bg-slate-900 text-white text-xs border border-slate-700"
+            data-lightbox-modal="true"
+            onClick={() => setLightboxSrc(null)}
+            onWheel={(e) => {
+              e.preventDefault();
+              stepLightbox(e.deltaY < 0 ? 1.15 : 1 / 1.15);
+            }}
+            className="fixed inset-0 z-50 bg-black/85 flex flex-col items-center justify-center p-4 dp-no-print"
           >
-            <button
-              type="button"
-              onClick={() => setLightboxZoom((z) => Math.max(0.5, z - 0.25))}
-              className="p-1 hover:text-sky-400"
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="flex items-center gap-2 mb-3 px-4 py-1.5 rounded-full bg-slate-900 text-white text-xs border border-slate-700"
             >
-              <ZoomOut className="w-4 h-4" />
-            </button>
-            <span className="font-mono min-w-[48px] text-center">
-              {Math.round(lightboxZoom * 100)}%
-            </span>
-            <button
-              type="button"
-              onClick={() => setLightboxZoom((z) => Math.min(3.5, z + 0.25))}
-              className="p-1 hover:text-sky-400"
+              <button
+                type="button"
+                onClick={() => stepLightbox(1 / 1.2)}
+                title="缩小图片"
+                className="p-1 hover:text-sky-400"
+              >
+                <ZoomOut className="w-4 h-4" />
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  setLightboxZoom((z) => (z === 'fit' ? 1 : 'fit'))
+                }
+                title="点击切换「适应窗口」与「1:1 原像素」"
+                className="font-mono min-w-[52px] text-center hover:text-sky-400"
+              >
+                {lightboxZoom === 'fit'
+                  ? '适应'
+                  : `${Math.round(lightboxZoom * 100)}%`}
+              </button>
+              <button
+                type="button"
+                onClick={() => stepLightbox(1.2)}
+                title="放大图片"
+                className="p-1 hover:text-sky-400"
+              >
+                <ZoomIn className="w-4 h-4" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setLightboxZoom(1)}
+                title="1:1 原生像素显示"
+                className={`px-1.5 py-0.5 rounded font-mono text-[11px] border ${
+                  lightboxZoom === 1
+                    ? 'border-sky-400 text-sky-300 bg-sky-500/20'
+                    : 'border-slate-700 hover:text-sky-400'
+                }`}
+              >
+                1:1
+              </button>
+              <button
+                type="button"
+                onClick={() => setLightboxSrc(null)}
+                title="关闭预览 (Esc)"
+                className="ml-1 p-1 hover:text-rose-400"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="max-w-full max-h-[88vh] overflow-auto bg-white rounded-xl p-2 shadow-2xl flex"
             >
-              <ZoomIn className="w-4 h-4" />
-            </button>
-            <button
-              type="button"
-              onClick={() => setLightboxSrc(null)}
-              className="ml-2 p-1 hover:text-rose-400"
-            >
-              <X className="w-4 h-4" />
-            </button>
+              <img
+                src={lightboxSrc}
+                alt="放大预览"
+                onDoubleClick={() =>
+                  setLightboxZoom((z) => (z === 'fit' ? 1 : 'fit'))
+                }
+                onLoad={(e) => {
+                  const im = e.currentTarget;
+                  if (im.naturalWidth > 0 && im.naturalHeight > 0) {
+                    setLightboxDims({ w: im.naturalWidth, h: im.naturalHeight });
+                  }
+                }}
+                style={
+                  lightboxZoom === 'fit'
+                    ? {
+                        maxWidth: `${maxFitW}px`,
+                        maxHeight: `${maxFitH}px`,
+                        objectFit: 'contain',
+                      }
+                    : scaledCssW && scaledCssH
+                      ? {
+                          width: `${scaledCssW}px`,
+                          height: `${scaledCssH}px`,
+                          minWidth: `${scaledCssW}px`,
+                          minHeight: `${scaledCssH}px`,
+                          maxWidth: 'none',
+                          maxHeight: 'none',
+                          imageRendering:
+                            isStaticRaster && lightboxZoom >= 2.5
+                              ? 'pixelated'
+                              : undefined,
+                        }
+                      : undefined
+                }
+                className="m-auto shrink-0 select-none"
+              />
+            </div>
           </div>
-          <div
-            onClick={(e) => e.stopPropagation()}
-            className="max-w-full max-h-[85vh] overflow-auto bg-white rounded-xl p-3 shadow-2xl"
-          >
-            <img
-              src={lightboxSrc}
-              alt="放大预览"
-              style={{
-                transform: `scale(${lightboxZoom})`,
-                transformOrigin: 'top center',
-              }}
-              className="max-w-full h-auto"
-            />
-          </div>
-        </div>
-      )}
+        );
+      })()}
     </div>
   );
 };

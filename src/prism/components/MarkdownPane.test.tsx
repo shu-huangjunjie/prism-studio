@@ -1,17 +1,29 @@
 import React from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MarkdownPane } from './MarkdownPane';
+import {
+  formatMarkdownImageInsertion,
+  type MarkdownImageSnippetItem,
+} from '@/utils/markdownImageUtils';
 
+let mockIsTauri = false;
 const mockReadMarkdownDocument = vi.fn();
 const mockSaveTextDocument = vi.fn();
 const mockPickSaveDocument = vi.fn();
+const mockPickImageFiles = vi.fn();
+const mockImportMarkdownImage = vi.fn();
+const mockImportClipboardMarkdownImages = vi.fn();
 
 vi.mock('@/api/client', () => ({
-  isTauriRuntime: () => false,
+  isTauriRuntime: () => mockIsTauri,
   readMarkdownDocument: (...args: unknown[]) => mockReadMarkdownDocument(...args),
   saveTextDocument: (...args: unknown[]) => mockSaveTextDocument(...args),
   pickSaveDocument: (...args: unknown[]) => mockPickSaveDocument(...args),
+  pickImageFiles: (...args: unknown[]) => mockPickImageFiles(...args),
+  importMarkdownImage: (...args: unknown[]) => mockImportMarkdownImage(...args),
+  importClipboardMarkdownImages: (...args: unknown[]) =>
+    mockImportClipboardMarkdownImages(...args),
   openInContextVault: vi.fn(),
 }));
 
@@ -32,9 +44,18 @@ vi.mock('@/components/MarkdownSourceEditor', () => {
         onChange: (val: string) => void;
         onSaveShortcut?: () => void;
         onEditorReady?: () => void;
+        onPasteImageFiles?: (files: File[]) => void;
+        onPasteEmptyClipboardFallback?: () => void;
+        onDropImageFiles?: (files: File[]) => void;
+        onDropSidebarImagePath?: (filePath: string) => void;
       },
       ref: React.Ref<unknown>
     ) => {
+      const valueRef = React.useRef(props.value);
+      valueRef.current = props.value;
+      const onChangeRef = React.useRef(props.onChange);
+      onChangeRef.current = props.onChange;
+
       React.useImperativeHandle(ref, () => ({
         focus: vi.fn(),
         undo: vi.fn(),
@@ -43,6 +64,16 @@ vi.mock('@/components/MarkdownSourceEditor', () => {
         wrapSelection: vi.fn(),
         toggleLinePrefix: vi.fn(),
         insertSnippet: vi.fn(),
+        insertImages: (items: MarkdownImageSnippetItem[]) => {
+          const cur = valueRef.current;
+          const formatted = formatMarkdownImageInsertion(
+            cur,
+            cur.length,
+            cur.length,
+            items
+          );
+          onChangeRef.current(`${cur}${formatted.text}`);
+        },
         jumpToLine: vi.fn(),
         scrollToLineAtTop: mockScrollToLineAtTop,
         setScrollRatio: mockSetScrollRatio,
@@ -56,6 +87,27 @@ vi.mock('@/components/MarkdownSourceEditor', () => {
           data-testid="mock-md-editor"
           value={props.value}
           onChange={(e) => props.onChange(e.target.value)}
+          onPaste={(e) => {
+            const files = Array.from(e.clipboardData?.files ?? []);
+            if (files.length > 0 && props.onPasteImageFiles) {
+              e.preventDefault();
+              props.onPasteImageFiles(files);
+            } else if (
+              !e.clipboardData?.getData('text/plain') &&
+              props.onPasteEmptyClipboardFallback
+            ) {
+              e.preventDefault();
+              props.onPasteEmptyClipboardFallback();
+            }
+          }}
+          onDrop={(e) => {
+            const raw = e.dataTransfer?.getData('application/x-prism-file-path');
+            if (raw && props.onDropSidebarImagePath) {
+              e.preventDefault();
+              const parsed = JSON.parse(raw) as { path: string };
+              props.onDropSidebarImagePath(parsed.path);
+            }
+          }}
           onKeyDown={(e) => {
             if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
               e.preventDefault();
@@ -73,6 +125,7 @@ vi.mock('@/components/MarkdownSourceEditor', () => {
 describe('MarkdownPane native edit, split live preview, and direct save', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mockIsTauri = false;
     localStorage.clear();
     mockEditorAnchor = { ratio: 0, topLine: 1, cursorLine: 1, totalLines: 10 };
 
@@ -356,5 +409,218 @@ describe('MarkdownPane native edit, split live preview, and direct save', () => 
 
     expect(await screen.findByText(/检测到磁盘上的原 Markdown 文件已被外部程序更新/)).toBeTruthy();
     expect(editor.value).toBe('# 我的未保存草稿');
+  });
+
+  it('supports Word-style proportional Ctrl+Wheel zoom and toolbar zoom controls in preview mode', async () => {
+    renderPane();
+    expect(await screen.findByText('原始正文内容。')).toBeTruthy();
+
+    const host = document.querySelector('[data-md-preview-zoom-host="true"]') as HTMLDivElement;
+    const outer = document.querySelector('[data-md-zoom-outer="true"]') as HTMLDivElement;
+    const surface = document.querySelector('[data-md-zoom-surface="true"]') as HTMLDivElement;
+    expect(host).toBeTruthy();
+    expect(outer).toBeTruthy();
+    expect(surface).toBeTruthy();
+
+    // Default comfortable width is 960px at 100% zoom
+    expect(surface.getAttribute('data-md-zoom')).toBe('1');
+    expect(outer.style.maxWidth).toBe('960px');
+
+    // Plain wheel without Ctrl must NOT alter zoom or prevent default scrolling
+    const plainWheel = new WheelEvent('wheel', {
+      deltaY: -120,
+      bubbles: true,
+      cancelable: true,
+    });
+    act(() => {
+      host.dispatchEvent(plainWheel);
+    });
+    expect(plainWheel.defaultPrevented).toBe(false);
+    expect(surface.getAttribute('data-md-zoom')).toBe('1');
+
+    // Ctrl + Wheel up zooms from 100% -> 110% -> 120%, widening outer sheet proportionally like Word
+    const zoomIn1 = new WheelEvent('wheel', {
+      deltaY: -120,
+      ctrlKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    act(() => {
+      host.dispatchEvent(zoomIn1);
+    });
+    expect(zoomIn1.defaultPrevented).toBe(true);
+    expect(surface.getAttribute('data-md-zoom')).toBe('1.1');
+    expect(outer.style.maxWidth).toBe('1056px');
+    expect(screen.getByText('110%')).toBeTruthy();
+
+    act(() => {
+      host.dispatchEvent(
+        new WheelEvent('wheel', {
+          deltaY: -120,
+          ctrlKey: true,
+          bubbles: true,
+          cancelable: true,
+        })
+      );
+    });
+    expect(surface.getAttribute('data-md-zoom')).toBe('1.2');
+    expect(outer.style.maxWidth).toBe('1152px');
+
+    // Toolbar zoom out and reset buttons
+    fireEvent.click(screen.getByRole('button', { name: '缩小预览' }));
+    expect(surface.getAttribute('data-md-zoom')).toBe('1.1');
+
+    fireEvent.click(screen.getByRole('button', { name: '放大预览' }));
+    expect(surface.getAttribute('data-md-zoom')).toBe('1.2');
+
+    fireEvent.click(document.querySelector('[data-md-zoom-reset="true"]') as HTMLElement);
+    expect(surface.getAttribute('data-md-zoom')).toBe('1');
+    expect(outer.style.maxWidth).toBe('960px');
+  });
+
+  it('lets users adjust page width presets and custom width/margin sliders from the preview toolbar', async () => {
+    renderPane();
+    expect(await screen.findByText('原始正文内容。')).toBeTruthy();
+
+    const host = document.querySelector('[data-md-preview-zoom-host="true"]') as HTMLDivElement;
+    const outer = document.querySelector('[data-md-zoom-outer="true"]') as HTMLDivElement;
+    expect(host.style.paddingLeft).toBe('28px');
+    expect(host.style.paddingRight).toBe('28px');
+
+    // Open layout popover
+    fireEvent.click(document.querySelector('[data-md-layout-btn="true"]') as HTMLElement);
+    expect(document.querySelector('[data-md-layout-popover="true"]')).toBeTruthy();
+
+    // Switch presets: 宽版 (1280px) -> 铺满 (none) -> 窄版 (760px)
+    fireEvent.click(document.querySelector('[data-md-width-preset="wide1280"]') as HTMLElement);
+    expect(outer.style.maxWidth).toBe('1280px');
+
+    fireEvent.click(document.querySelector('[data-md-width-preset="full"]') as HTMLElement);
+    expect(outer.style.maxWidth).toBe('none');
+
+    fireEvent.click(document.querySelector('[data-md-width-preset="narrow"]') as HTMLElement);
+    expect(outer.style.maxWidth).toBe('760px');
+
+    // Adjust custom width & side margin sliders
+    const widthSlider = screen.getByLabelText('版心最大宽度') as HTMLInputElement;
+    fireEvent.change(widthSlider, { target: { value: '1400' } });
+    expect(outer.style.maxWidth).toBe('1400px');
+
+    const marginSlider = screen.getByLabelText('左右安全边距') as HTMLInputElement;
+    fireEvent.change(marginSlider, { target: { value: '16' } });
+    expect(host.style.paddingLeft).toBe('16px');
+    expect(host.style.paddingRight).toBe('16px');
+
+    // Reset restores defaults (comfortable 960px + 28px side margin)
+    fireEvent.click(screen.getByRole('button', { name: /恢复默认/ }));
+    expect(outer.style.maxWidth).toBe('960px');
+    expect(host.style.paddingLeft).toBe('28px');
+    expect(host.style.paddingRight).toBe('28px');
+  });
+
+  it('supports Word-style Insert Image popover (URL, clipboard paste, storage policy) and Explorer/Sidebar drops', async () => {
+    mockIsTauri = true;
+    mockPickImageFiles.mockResolvedValueOnce(['D:\\desktop\\picked_fig.png']);
+    mockImportClipboardMarkdownImages.mockResolvedValueOnce([
+      {
+        savedPath: 'D:\\thesis\\images\\shot_01.png',
+        slashPath: 'D:/thesis/images/shot_01.png',
+        relativePath: 'images/shot_01.png',
+        markdownHref: 'images/shot_01.png',
+        altText: '图片说明',
+        copied: true,
+      },
+    ]);
+    mockImportMarkdownImage.mockImplementation(
+      async (opts: { sourcePath?: string; copyMode?: string }) => {
+        const isPicked = opts.sourcePath?.includes('picked_fig.png');
+        const name = isPicked ? 'picked_fig' : 'fig1';
+        return {
+          savedPath: `D:\\thesis\\images\\${name}.png`,
+          slashPath: `D:/thesis/images/${name}.png`,
+          relativePath:
+            opts.copyMode === 'relative_only'
+              ? `../exports/${name}.png`
+              : `images/${name}.png`,
+          markdownHref:
+            opts.copyMode === 'relative_only'
+              ? `../exports/${name}.png`
+              : `images/${name}.png`,
+          altText: name,
+          copied: opts.copyMode !== 'relative_only',
+        };
+      }
+    );
+
+    const { onDirtyChange } = renderPane();
+    expect(await screen.findByText('原始正文内容。')).toBeTruthy();
+
+    // Switch to split mode and open Insert Image popover
+    fireEvent.click(document.querySelector('[data-md-mode="split"]') as HTMLElement);
+    const editor = (await screen.findByTestId('mock-md-editor')) as HTMLTextAreaElement;
+
+    fireEvent.click(document.querySelector('[data-md-insert-image-btn="true"]') as HTMLElement);
+    expect(document.querySelector('[data-md-image-popover="true"]')).toBeTruthy();
+
+    // 1. Insert image URL with caption
+    fireEvent.change(screen.getByLabelText('图片链接地址'), {
+      target: { value: 'https://example.com/fig 1 (final).png' },
+    });
+    fireEvent.change(screen.getByLabelText('图片说明文字'), {
+      target: { value: '图 1 架构图' },
+    });
+    fireEvent.click(document.querySelector('[data-md-insert-url-submit="true"]') as HTMLElement);
+
+    expect(editor.value).toContain(
+      '![图 1 架构图](https://example.com/fig%201%20%28final%29.png)'
+    );
+    expect(onDirtyChange).toHaveBeenLastCalledWith('D:\\thesis\\口播逐字稿.md', true);
+
+    // 2. Pick local image via native multi-select dialog
+    fireEvent.click(document.querySelector('[data-md-insert-image-btn="true"]') as HTMLElement);
+    fireEvent.click(document.querySelector('[data-md-pick-local-images="true"]') as HTMLElement);
+
+    await waitFor(() => {
+      expect(mockPickImageFiles).toHaveBeenCalledWith('D:\\thesis');
+      expect(editor.value).toContain('![picked_fig](images/picked_fig.png)');
+    });
+
+    // 3. Re-open popover, switch storage mode to relative_only, and trigger clipboard paste
+    fireEvent.click(document.querySelector('[data-md-insert-image-btn="true"]') as HTMLElement);
+    fireEvent.click(document.querySelector('[data-md-image-mode="relative_only"]') as HTMLElement);
+    fireEvent.click(document.querySelector('[data-md-paste-clipboard-image="true"]') as HTMLElement);
+
+    await waitFor(() => {
+      expect(mockImportClipboardMarkdownImages).toHaveBeenCalledWith(
+        'D:\\thesis\\口播逐字稿.md',
+        'relative_only'
+      );
+    });
+    await waitFor(() => {
+      expect(editor.value).toContain('![图片说明](images/shot_01.png)');
+    });
+
+    // 4. Simulate Windows Explorer image drop forwarded from PrismWorkbench
+    act(() => {
+      window.dispatchEvent(
+        new CustomEvent('prism://insert-markdown-images', {
+          detail: {
+            tabId: 'D:\\thesis\\口播逐字稿.md',
+            paths: ['D:\\exports\\fig1.png'],
+          },
+        })
+      );
+    });
+
+    await waitFor(() => {
+      expect(mockImportMarkdownImage).toHaveBeenCalledWith({
+        markdownPath: 'D:\\thesis\\口播逐字稿.md',
+        sourcePath: 'D:\\exports\\fig1.png',
+        copyMode: 'relative_only',
+      });
+    });
+    await waitFor(() => {
+      expect(editor.value).toContain('![fig1](../exports/fig1.png)');
+    });
   });
 });

@@ -439,6 +439,9 @@ body,
 .dp-scroll-beyond-end {
   padding-bottom: 48vh;
 }
+.dp-md-zoom-surface {
+  transform-origin: top center;
+}
 .dp-cm-host .cm-gutters {
   border-right: 1px solid var(--dp-border);
   padding-right: 4px;
@@ -656,6 +659,12 @@ body,
   }
   .dp-scroll-beyond-end {
     padding-bottom: 0 !important;
+  }
+  .dp-md-zoom-outer {
+    max-width: none !important;
+  }
+  .dp-md-zoom-surface {
+    zoom: 1 !important;
   }
 }
 

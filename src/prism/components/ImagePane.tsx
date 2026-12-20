@@ -8,6 +8,7 @@ import {
   Minus,
   Plus,
   RefreshCw,
+  Sparkles,
 } from 'lucide-react';
 import {
   isTauriRuntime,
@@ -16,6 +17,11 @@ import {
   scanWorkspace,
 } from '@/api/client';
 import { buildAssetStreamUrl, formatFileSize } from '@/utils/pathUtils';
+import {
+  computeImageDisplayLayout,
+  isStaticRasterImagePath,
+  renderSharpDownscaledCanvas,
+} from '@/utils/sharpImageRenderer';
 import {
   getParentDirPath,
   normalizePathKey,
@@ -44,9 +50,27 @@ type BgMode = 'checker' | 'light' | 'dark';
 
 const MIN_ZOOM = 0.1;
 const MAX_ZOOM = 8;
+const VIEWPORT_PADDING_PX = 10;
+const SHARP_MODE_STORAGE_KEY = 'prism_img_sharp_render_v1';
 
 // Cache sibling image lists for standalone files opened outside mounted workspace roots
 const standaloneSiblingCache = new Map<string, ImageGalleryItem[]>();
+
+function loadSavedSharpMode(): boolean {
+  try {
+    const raw = localStorage.getItem(SHARP_MODE_STORAGE_KEY);
+    if (raw === '0') return false;
+  } catch {
+    // ignore storage errors
+  }
+  return true;
+}
+
+function getSafeDevicePixelRatio(): number {
+  if (typeof window === 'undefined') return 1;
+  const dpr = window.devicePixelRatio;
+  return Number.isFinite(dpr) && dpr > 0 ? dpr : 1;
+}
 
 function clampZoom(value: number): number {
   return Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, Number(value.toFixed(3))));
@@ -94,6 +118,16 @@ export const ImagePane: React.FC<ImagePaneProps> = ({
   const [loadError, setLoadError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [isPanning, setIsPanning] = useState(false);
+  const [sharpEnabled, setSharpEnabled] = useState<boolean>(loadSavedSharpMode);
+  const [dpr, setDpr] = useState<number>(getSafeDevicePixelRatio);
+  const [viewportSize, setViewportSize] = useState<{ w: number; h: number }>({
+    w: 0,
+    h: 0,
+  });
+  const [imageLoadSeq, setImageLoadSeq] = useState(0);
+  const [sharpCanvasReadyKey, setSharpCanvasReadyKey] = useState<string | null>(
+    null
+  );
   const [standaloneSiblings, setStandaloneSiblings] = useState<ImageGalleryItem[]>(
     () => {
       const parentDir = getParentDirPath(filePath);
@@ -104,8 +138,11 @@ export const ImagePane: React.FC<ImagePaneProps> = ({
 
   const hostRef = useRef<HTMLDivElement>(null);
   const imgRef = useRef<HTMLImageElement>(null);
+  const canvasRef = useRef<HTMLCanvasElement>(null);
   const zoomRef = useRef<number | 'fit'>(zoom);
   const dimensionsRef = useRef<{ w: number; h: number } | null>(dimensions);
+  const dprRef = useRef<number>(dpr);
+  const effectiveFitScaleRef = useRef<number | null>(null);
   const panStateRef = useRef<{
     startX: number;
     startY: number;
@@ -115,15 +152,61 @@ export const ImagePane: React.FC<ImagePaneProps> = ({
 
   zoomRef.current = zoom;
   dimensionsRef.current = dimensions;
+  dprRef.current = dpr;
 
   const streamUrl = `${buildAssetStreamUrl(assetBaseUrl, slashPath)}?v=${reloadKey}`;
+  const isCorsStream = /^https?:\/\//i.test(streamUrl);
+  const supportsSharpCanvas = isStaticRasterImagePath(slashPath);
 
   useEffect(() => {
     setDimensions(null);
     setLoadError(null);
     setActionError(null);
     setZoom('fit');
+    setSharpCanvasReadyKey(null);
   }, [filePath]);
+
+  // Measure viewport size and track live DPR changes (including moving between 175% laptop & 100% monitor)
+  useEffect(() => {
+    const host = hostRef.current;
+    const syncViewport = () => {
+      const el = hostRef.current;
+      if (!el) return;
+      const w = Math.max(0, el.clientWidth - VIEWPORT_PADDING_PX * 2);
+      const h = Math.max(0, el.clientHeight - VIEWPORT_PADDING_PX * 2);
+      setViewportSize((prev) => (prev.w === w && prev.h === h ? prev : { w, h }));
+    };
+
+    syncViewport();
+
+    let ro: ResizeObserver | null = null;
+    if (host && typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(syncViewport);
+      ro.observe(host);
+    }
+
+    const onResize = () => {
+      setDpr(getSafeDevicePixelRatio());
+      syncViewport();
+    };
+    window.addEventListener('resize', onResize);
+
+    let mql: MediaQueryList | null = null;
+    const onDprChange = () => {
+      setDpr(getSafeDevicePixelRatio());
+      syncViewport();
+    };
+    if (typeof window.matchMedia === 'function') {
+      mql = window.matchMedia(`(resolution: ${dpr}dppx)`);
+      mql.addEventListener?.('change', onDprChange);
+    }
+
+    return () => {
+      ro?.disconnect();
+      window.removeEventListener('resize', onResize);
+      mql?.removeEventListener?.('change', onDprChange);
+    };
+  }, [dpr]);
 
   // Fallback discovery for standalone images opened outside mounted workspace roots
   useEffect(() => {
@@ -230,17 +313,24 @@ export const ImagePane: React.FC<ImagePaneProps> = ({
         arr.findIndex((other) => other && pathsEqual(other.path, item.path)) === idx
     );
     toPreload.forEach((item) => {
+      const url = `${buildAssetStreamUrl(assetBaseUrl, item.slashPath)}?v=0`;
       const img = new window.Image();
-      img.src = `${buildAssetStreamUrl(assetBaseUrl, item.slashPath)}?v=0`;
+      if (/^https?:\/\//i.test(url)) {
+        img.crossOrigin = 'anonymous';
+      }
+      img.src = url;
     });
   }, [assetBaseUrl, canNavigate, currentIndex, filePath, gallery]);
 
   const getEffectiveZoom = useCallback((): number => {
     if (zoomRef.current !== 'fit') return zoomRef.current;
+    if (effectiveFitScaleRef.current && effectiveFitScaleRef.current > 0) {
+      return effectiveFitScaleRef.current;
+    }
     const img = imgRef.current;
     const dims = dimensionsRef.current;
     if (img && dims && dims.w > 0 && img.clientWidth > 0) {
-      return img.clientWidth / dims.w;
+      return (img.clientWidth * dprRef.current) / dims.w;
     }
     return 1;
   }, []);
@@ -254,17 +344,32 @@ export const ImagePane: React.FC<ImagePaneProps> = ({
       );
       if (Math.abs(nextScale - currentScale) < 0.001) return;
 
-      // Preserve cursor anchor position inside the scroll viewport when zooming with wheel
+      // Preserve cursor anchor relative to the actual image rect when zooming with wheel
       let nextScroll: { left: number; top: number } | null = null;
       if (host && anchorClient) {
-        const rect = host.getBoundingClientRect();
-        const cursorX = anchorClient.x - rect.left;
-        const cursorY = anchorClient.y - rect.top;
+        const hostRect = host.getBoundingClientRect();
+        const visualEl =
+          canvasRef.current && canvasRef.current.clientWidth > 0
+            ? canvasRef.current
+            : imgRef.current;
+        const visRect = visualEl?.getBoundingClientRect();
+        const cursorX = anchorClient.x - hostRect.left;
+        const cursorY = anchorClient.y - hostRect.top;
         const ratio = nextScale / currentScale;
-        nextScroll = {
-          left: Math.max(0, (host.scrollLeft + cursorX) * ratio - cursorX),
-          top: Math.max(0, (host.scrollTop + cursorY) * ratio - cursorY),
-        };
+
+        if (visRect && visRect.width > 0 && visRect.height > 0) {
+          const imgRelX = anchorClient.x - visRect.left;
+          const imgRelY = anchorClient.y - visRect.top;
+          nextScroll = {
+            left: Math.max(0, VIEWPORT_PADDING_PX + imgRelX * ratio - cursorX),
+            top: Math.max(0, VIEWPORT_PADDING_PX + imgRelY * ratio - cursorY),
+          };
+        } else {
+          nextScroll = {
+            left: Math.max(0, (host.scrollLeft + cursorX) * ratio - cursorX),
+            top: Math.max(0, (host.scrollTop + cursorY) * ratio - cursorY),
+          };
+        }
       }
 
       setZoom(nextScale);
@@ -364,14 +469,90 @@ export const ImagePane: React.FC<ImagePaneProps> = ({
   const bgLabel =
     bgMode === 'checker' ? '棋盘底' : bgMode === 'light' ? '白底' : '暗底';
 
+  const toggleSharpMode = () => {
+    setSharpEnabled((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem(SHARP_MODE_STORAGE_KEY, next ? '1' : '0');
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  };
+
+  // Compute device-pixel-snapped display layout (eliminates 125%/150%/175% fractional DPI blur)
+  const displayLayout = useMemo(() => {
+    if (!dimensions || dimensions.w <= 0 || dimensions.h <= 0) return null;
+    if (zoom === 'fit' && (viewportSize.w <= 0 || viewportSize.h <= 0)) {
+      return null;
+    }
+    return computeImageDisplayLayout({
+      naturalWidth: dimensions.w,
+      naturalHeight: dimensions.h,
+      viewportWidth: viewportSize.w,
+      viewportHeight: viewportSize.h,
+      zoom,
+      dpr,
+    });
+  }, [dimensions, dpr, viewportSize.h, viewportSize.w, zoom]);
+
+  effectiveFitScaleRef.current =
+    zoom === 'fit' ? (displayLayout?.effectiveScale ?? null) : null;
+
+  const shouldUseSharpCanvas =
+    Boolean(displayLayout?.useSharpCanvas) &&
+    supportsSharpCanvas &&
+    sharpEnabled &&
+    !loadError;
+
+  const desiredCanvasKey =
+    shouldUseSharpCanvas && displayLayout
+      ? `${slashPath}|${reloadKey}|${imageLoadSeq}|${displayLayout.physicalWidth}x${displayLayout.physicalHeight}`
+      : null;
+
+  useEffect(() => {
+    if (!shouldUseSharpCanvas || !displayLayout || !desiredCanvasKey) {
+      setSharpCanvasReadyKey(null);
+      return;
+    }
+    const img = imgRef.current;
+    const canvas = canvasRef.current;
+    if (!img || !canvas || !img.complete || img.naturalWidth <= 0) return;
+
+    const rafId = requestAnimationFrame(() => {
+      const ok = renderSharpDownscaledCanvas(
+        img,
+        canvas,
+        displayLayout.physicalWidth,
+        displayLayout.physicalHeight,
+        true
+      );
+      setSharpCanvasReadyKey(ok ? desiredCanvasKey : null);
+    });
+    return () => cancelAnimationFrame(rafId);
+  }, [desiredCanvasKey, displayLayout, shouldUseSharpCanvas]);
+
+  const isSharpCanvasActive =
+    Boolean(desiredCanvasKey) && sharpCanvasReadyKey === desiredCanvasKey;
+
   const scaledWidth =
     zoom !== 'fit' && dimensions && dimensions.w > 0
-      ? Math.max(16, Math.round(dimensions.w * zoom))
+      ? displayLayout
+        ? Number(displayLayout.cssWidth.toFixed(2))
+        : Math.max(16, Math.round((dimensions.w * zoom) / dpr))
       : undefined;
   const scaledHeight =
     zoom !== 'fit' && dimensions && dimensions.h > 0
-      ? Math.max(16, Math.round(dimensions.h * zoom))
+      ? displayLayout
+        ? Number(displayLayout.cssHeight.toFixed(2))
+        : Math.max(16, Math.round((dimensions.h * zoom) / dpr))
       : undefined;
+
+  const fitZoomPct =
+    zoom === 'fit' && displayLayout
+      ? Math.max(1, Math.round(displayLayout.effectiveScale * 100))
+      : null;
 
   return (
     <div
@@ -464,7 +645,11 @@ export const ImagePane: React.FC<ImagePaneProps> = ({
             <button
               type="button"
               onClick={() => setZoom((z) => (z === 'fit' ? 1 : 'fit'))}
-              title="切换「适应窗口」与「100% 原尺寸」（也可双击图片切换）"
+              title={
+                fitZoomPct !== null
+                  ? `当前适应窗口（${fitZoomPct}%），点击或双击切换为「1:1 原像素」`
+                  : '切换「适应窗口」与「1:1 原像素」（也可双击图片切换）'
+              }
               className="px-1.5 font-mono text-[11px] min-w-[46px] text-center"
             >
               {zoom === 'fit' ? '适应' : `${Math.round(zoom * 100)}%`}
@@ -481,16 +666,61 @@ export const ImagePane: React.FC<ImagePaneProps> = ({
 
           <button
             type="button"
+            onClick={() => setZoom(1)}
+            title="1:1 原生像素显示（无缩放失真，适配高分屏 DPI）"
+            className="px-1.5 py-0.5 rounded border hover:opacity-85 transition font-mono text-[11px]"
+            style={{
+              backgroundColor:
+                zoom === 1 ? 'var(--dp-accent-soft)' : 'var(--dp-surface)',
+              borderColor:
+                zoom === 1 ? 'var(--dp-accent)' : 'var(--dp-border-strong)',
+              color: zoom === 1 ? 'var(--dp-accent)' : undefined,
+            }}
+          >
+            1:1
+          </button>
+
+          <button
+            type="button"
             onClick={() => setZoom('fit')}
             title="适应窗口"
             className="p-1 rounded border hover:opacity-85 transition"
             style={{
-              backgroundColor: 'var(--dp-surface)',
-              borderColor: 'var(--dp-border-strong)',
+              backgroundColor:
+                zoom === 'fit' ? 'var(--dp-accent-soft)' : 'var(--dp-surface)',
+              borderColor:
+                zoom === 'fit' ? 'var(--dp-accent)' : 'var(--dp-border-strong)',
+              color: zoom === 'fit' ? 'var(--dp-accent)' : undefined,
             }}
           >
             <Maximize2 className="w-3.5 h-3.5" />
           </button>
+
+          {supportsSharpCanvas && (
+            <button
+              type="button"
+              data-image-sharp-toggle="true"
+              onClick={toggleSharpMode}
+              title={
+                sharpEnabled
+                  ? '超清缩略渲染已开启：采用渐进式高分屏重采样与自适应微锐化，解决大图缩小模糊（点击切换原生渲染对比）'
+                  : '点击开启超清缩略渲染（解决高分辨率科研图缩小查看模糊）'
+              }
+              className="flex items-center gap-1 px-1.5 py-0.5 rounded border hover:opacity-85 transition text-[11px]"
+              style={{
+                backgroundColor: sharpEnabled
+                  ? 'var(--dp-accent-soft)'
+                  : 'var(--dp-surface)',
+                borderColor: sharpEnabled
+                  ? 'var(--dp-accent)'
+                  : 'var(--dp-border-strong)',
+                color: sharpEnabled ? 'var(--dp-accent)' : undefined,
+              }}
+            >
+              <Sparkles className="w-3 h-3" />
+              <span className="hidden lg:inline">超清</span>
+            </button>
+          )}
 
           <button
             type="button"
@@ -599,8 +829,11 @@ export const ImagePane: React.FC<ImagePaneProps> = ({
         <div
           ref={hostRef}
           onMouseDown={handleMouseDown}
-          style={bgStyle}
-          className={`flex-1 min-h-0 overflow-auto flex p-6 ${
+          style={{
+            ...bgStyle,
+            padding: `${VIEWPORT_PADDING_PX}px`,
+          }}
+          className={`flex-1 min-h-0 overflow-auto flex ${
             zoom !== 'fit'
               ? isPanning
                 ? 'cursor-grabbing'
@@ -640,48 +873,85 @@ export const ImagePane: React.FC<ImagePaneProps> = ({
               </div>
             </div>
           ) : (
-            <img
-              ref={imgRef}
-              key={`${slashPath}-${reloadKey}`}
-              src={streamUrl}
-              alt={name}
-              draggable={false}
-              onDoubleClick={() => setZoom((z) => (z === 'fit' ? 1 : 'fit'))}
-              onLoad={(e) => {
-                const img = e.currentTarget;
-                const w = img.naturalWidth || img.clientWidth || 800;
-                const h = img.naturalHeight || img.clientHeight || 600;
-                setDimensions({ w, h });
-                setLoadError(null);
-              }}
-              onError={() =>
-                setLoadError('图片格式暂不被 WebView 原生支持，或文件路径已变更。')
-              }
-              style={
-                zoom === 'fit'
-                  ? {
-                      maxWidth: '100%',
-                      maxHeight: '100%',
-                      objectFit: 'contain',
-                    }
-                  : scaledWidth && scaledHeight
-                    ? {
-                        width: `${scaledWidth}px`,
-                        height: `${scaledHeight}px`,
-                        minWidth: `${scaledWidth}px`,
-                        minHeight: `${scaledHeight}px`,
-                        maxWidth: 'none',
-                        maxHeight: 'none',
-                      }
-                    : {
-                        transform: `scale(${zoom})`,
-                        transformOrigin: 'center center',
-                        maxWidth: 'none',
-                        maxHeight: 'none',
-                      }
-              }
-              className="m-auto shrink-0 shadow-md rounded-sm select-none"
-            />
+            <>
+              {shouldUseSharpCanvas && displayLayout && (
+                <canvas
+                  ref={canvasRef}
+                  role="img"
+                  aria-label={name}
+                  data-sharp-image-canvas="true"
+                  data-physical-size={`${displayLayout.physicalWidth}x${displayLayout.physicalHeight}`}
+                  onDoubleClick={() => setZoom((z) => (z === 'fit' ? 1 : 'fit'))}
+                  style={{
+                    width: `${displayLayout.cssWidth}px`,
+                    height: `${displayLayout.cssHeight}px`,
+                    minWidth: `${displayLayout.cssWidth}px`,
+                    minHeight: `${displayLayout.cssHeight}px`,
+                    display: isSharpCanvasActive ? 'block' : 'none',
+                  }}
+                  className="m-auto shrink-0 shadow-md select-none"
+                />
+              )}
+              <img
+                ref={imgRef}
+                key={`${slashPath}-${reloadKey}`}
+                src={streamUrl}
+                alt={name}
+                crossOrigin={isCorsStream ? 'anonymous' : undefined}
+                decoding="async"
+                draggable={false}
+                onDoubleClick={() => setZoom((z) => (z === 'fit' ? 1 : 'fit'))}
+                onLoad={(e) => {
+                  const img = e.currentTarget;
+                  const w = img.naturalWidth || img.clientWidth || 800;
+                  const h = img.naturalHeight || img.clientHeight || 600;
+                  setDimensions({ w, h });
+                  setLoadError(null);
+                  setImageLoadSeq((s) => s + 1);
+                }}
+                onError={() =>
+                  setLoadError('图片格式暂不被 WebView 原生支持，或文件路径已变更。')
+                }
+                style={
+                  isSharpCanvasActive
+                    ? { display: 'none' }
+                    : zoom === 'fit'
+                      ? displayLayout
+                        ? {
+                            width: `${displayLayout.cssWidth}px`,
+                            height: `${displayLayout.cssHeight}px`,
+                            maxWidth: '100%',
+                            maxHeight: '100%',
+                            objectFit: 'contain',
+                          }
+                        : {
+                            maxWidth: '100%',
+                            maxHeight: '100%',
+                            objectFit: 'contain',
+                          }
+                      : scaledWidth && scaledHeight
+                        ? {
+                            width: `${scaledWidth}px`,
+                            height: `${scaledHeight}px`,
+                            minWidth: `${scaledWidth}px`,
+                            minHeight: `${scaledHeight}px`,
+                            maxWidth: 'none',
+                            maxHeight: 'none',
+                            imageRendering:
+                              supportsSharpCanvas && zoom >= 2.5
+                                ? 'pixelated'
+                                : undefined,
+                          }
+                        : {
+                            transform: `scale(${zoom})`,
+                            transformOrigin: 'center center',
+                            maxWidth: 'none',
+                            maxHeight: 'none',
+                          }
+                }
+                className="m-auto shrink-0 shadow-md select-none"
+              />
+            </>
           )}
         </div>
       </div>

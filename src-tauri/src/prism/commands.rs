@@ -395,6 +395,24 @@ pub async fn pick_document_file(
 }
 
 #[tauri::command]
+pub async fn pick_image_files(
+    window: WebviewWindow,
+    initial_dir: Option<String>,
+) -> Result<Vec<String>, String> {
+    #[cfg(windows)]
+    {
+        let hwnd = window.hwnd().map(|h| h.0 as isize).unwrap_or(0);
+        let dir = initial_dir.unwrap_or_default();
+        run_blocking(move || super::dialogs::pick_images(hwnd, dir)).await
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (window, initial_dir);
+        Err("当前仅支持 Windows 原生对话框".into())
+    }
+}
+
+#[tauri::command]
 pub async fn pick_save_document(
     window: WebviewWindow,
     initial_dir: Option<String>,
@@ -1303,6 +1321,453 @@ pub async fn git_commit_changes(
 #[tauri::command]
 pub async fn git_sync_remote(root_path: String, action: String) -> Result<String, String> {
     run_blocking(move || super::git_panel::git_sync_remote(&root_path, &action)).await
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InsertedMarkdownImage {
+    pub saved_path: String,
+    pub slash_path: String,
+    pub relative_path: String,
+    pub markdown_href: String,
+    pub alt_text: String,
+    pub copied: bool,
+}
+
+fn is_supported_image_extension(ext: &str) -> bool {
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "png" | "jpg" | "jpeg" | "jfif" | "webp" | "gif" | "svg" | "bmp" | "avif" | "ico"
+    )
+}
+
+fn sanitize_image_filename_stem(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .map(|c| match c {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
+            c if c.is_control() => '_',
+            _ => c,
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('.');
+    if trimmed.is_empty() {
+        "image".to_string()
+    } else {
+        trimmed.chars().take(80).collect()
+    }
+}
+
+fn encode_markdown_image_href(posix_path: &str) -> String {
+    let mut out = String::with_capacity(posix_path.len() + 8);
+    for ch in posix_path.chars() {
+        match ch {
+            ' ' => out.push_str("%20"),
+            '(' => out.push_str("%28"),
+            ')' => out.push_str("%29"),
+            '#' => out.push_str("%23"),
+            '?' => out.push_str("%3F"),
+            '%' => out.push_str("%25"),
+            '<' => out.push_str("%3C"),
+            '>' => out.push_str("%3E"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn compute_relative_posix_path(base_dir: &Path, target_file: &Path) -> Option<String> {
+    let base_canon = std::fs::canonicalize(base_dir).unwrap_or_else(|_| base_dir.to_path_buf());
+    let target_canon =
+        std::fs::canonicalize(target_file).unwrap_or_else(|_| target_file.to_path_buf());
+
+    let base_str = normalize_windows_path(&base_canon.to_string_lossy());
+    let target_str = normalize_windows_path(&target_canon.to_string_lossy());
+
+    let base_parts: Vec<&str> = base_str
+        .split('\\')
+        .filter(|s| !s.is_empty())
+        .collect();
+    let target_parts: Vec<&str> = target_str
+        .split('\\')
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    if base_parts.is_empty() || target_parts.is_empty() {
+        return None;
+    }
+
+    // Different drive letters on Windows (e.g. C: vs D:) cannot form a relative path
+    if !base_parts[0].eq_ignore_ascii_case(target_parts[0]) {
+        return None;
+    }
+
+    let mut common = 0usize;
+    while common < base_parts.len()
+        && common < target_parts.len()
+        && base_parts[common].eq_ignore_ascii_case(target_parts[common])
+    {
+        common += 1;
+    }
+
+    let mut rel_parts: Vec<&str> = Vec::new();
+    for _ in common..base_parts.len() {
+        rel_parts.push("..");
+    }
+    for part in &target_parts[common..] {
+        rel_parts.push(part);
+    }
+
+    if rel_parts.is_empty() {
+        return None;
+    }
+    Some(rel_parts.join("/"))
+}
+
+fn choose_markdown_assets_dir(doc_dir: &Path) -> PathBuf {
+    let images_dir = doc_dir.join("images");
+    if images_dir.is_dir() {
+        return images_dir;
+    }
+    let assets_dir = doc_dir.join("assets");
+    if assets_dir.is_dir() {
+        return assets_dir;
+    }
+    images_dir
+}
+
+fn pick_unique_image_dest(assets_dir: &Path, stem: &str, ext: &str, incoming_bytes: Option<&[u8]>) -> PathBuf {
+    let safe_stem = sanitize_image_filename_stem(stem);
+    let safe_ext = ext.trim_start_matches('.').to_ascii_lowercase();
+    let final_ext = if is_supported_image_extension(&safe_ext) {
+        safe_ext
+    } else {
+        "png".to_string()
+    };
+
+    let primary = assets_dir.join(format!("{safe_stem}.{final_ext}"));
+    if !primary.exists() {
+        return primary;
+    }
+    // Reuse identical image already stored under the exact same name (prevents duplicate clutter)
+    if let Some(bytes) = incoming_bytes {
+        if let Ok(existing) = std::fs::read(&primary) {
+            if existing == bytes {
+                return primary;
+            }
+        }
+    }
+
+    for idx in 2..10000 {
+        let candidate = assets_dir.join(format!("{safe_stem}_{idx}.{final_ext}"));
+        if !candidate.exists() {
+            return candidate;
+        }
+        if let Some(bytes) = incoming_bytes {
+            if let Ok(existing) = std::fs::read(&candidate) {
+                if existing == bytes {
+                    return candidate;
+                }
+            }
+        }
+    }
+    let ts = chrono::Local::now().format("%Y%m%d_%H%M%S_%3f");
+    assets_dir.join(format!("{safe_stem}_{ts}.{final_ext}"))
+}
+
+fn import_markdown_image_internal(
+    markdown_path: &str,
+    source_path: Option<&str>,
+    base64_data: Option<&str>,
+    suggested_name: Option<&str>,
+    copy_mode: &str,
+    server: Option<&super::asset_server::AssetServer>,
+) -> Result<InsertedMarkdownImage, String> {
+    let cleaned_md = normalize_windows_path(markdown_path);
+    if cleaned_md.is_empty() {
+        return Err("请先保存当前 Markdown 文档，再插入本地图片".to_string());
+    }
+    let md_path = Path::new(&cleaned_md);
+    let (doc_dir, doc_stem) = if md_path.is_dir() {
+        (md_path.to_path_buf(), "doc".to_string())
+    } else {
+        let parent = md_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .ok_or_else(|| "无法确定 Markdown 文档所在文件夹".to_string())?
+            .to_path_buf();
+        let stem = md_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("image")
+            .to_string();
+        (parent, stem)
+    };
+
+    std::fs::create_dir_all(&doc_dir).map_err(|e| format!("无法创建文档目录：{e}"))?;
+    if let Some(srv) = server {
+        srv.authorize_dir(&doc_dir);
+    }
+
+    let mode = copy_mode.trim().to_ascii_lowercase();
+
+    // Case 1: Existing local image file (picker / Explorer drag-drop / Sidebar drag-drop)
+    if let Some(src_raw) = source_path.map(str::trim).filter(|s| !s.is_empty()) {
+        let src_cleaned = normalize_windows_path(src_raw);
+        let src_path = Path::new(&src_cleaned);
+        if !src_path.is_file() {
+            return Err(format!("图片文件不存在：{src_cleaned}"));
+        }
+
+        let ext = src_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("png")
+            .to_ascii_lowercase();
+        if !is_supported_image_extension(&ext) {
+            return Err(format!("暂不支持该图片格式：.{ext}"));
+        }
+
+        let stem = src_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("image")
+            .to_string();
+
+        let rel_opt = compute_relative_posix_path(&doc_dir, src_path);
+        let is_inside_doc_dir = rel_opt
+            .as_deref()
+            .map(|r| !r.starts_with("../") && r != "..")
+            .unwrap_or(false);
+
+        let should_copy = match mode.as_str() {
+            "always_copy" => true,
+            "relative_only" => false,
+            _ => !is_inside_doc_dir, // "smart": reuse local project images, copy external ones into images/
+        };
+
+        if !should_copy {
+            if let Some(srv) = server {
+                srv.authorize_file_context(src_path);
+            }
+            let slash_path = to_slash_path(src_path);
+            let relative_path = rel_opt.unwrap_or_else(|| slash_path.clone());
+            let markdown_href = encode_markdown_image_href(&relative_path);
+            return Ok(InsertedMarkdownImage {
+                saved_path: src_cleaned,
+                slash_path,
+                relative_path,
+                markdown_href,
+                alt_text: stem,
+                copied: false,
+            });
+        }
+
+        let assets_dir = choose_markdown_assets_dir(&doc_dir);
+        std::fs::create_dir_all(&assets_dir)
+            .map_err(|e| format!("无法创建图片资源目录：{e}"))?;
+        let bytes = std::fs::read(src_path).map_err(|e| format!("读取原图片失败：{e}"))?;
+        let dest_path = pick_unique_image_dest(&assets_dir, &stem, &ext, Some(&bytes));
+        if !dest_path.exists() {
+            std::fs::write(&dest_path, &bytes)
+                .map_err(|e| format!("复制图片到文档目录失败：{e}"))?;
+        }
+        if let Some(srv) = server {
+            srv.authorize_dir(&assets_dir);
+            srv.authorize_file_context(&dest_path);
+        }
+
+        let saved_path = normalize_windows_path(&dest_path.to_string_lossy());
+        let slash_path = to_slash_path(&dest_path);
+        let relative_path = compute_relative_posix_path(&doc_dir, &dest_path)
+            .unwrap_or_else(|| slash_path.clone());
+        let markdown_href = encode_markdown_image_href(&relative_path);
+        return Ok(InsertedMarkdownImage {
+            saved_path,
+            slash_path,
+            relative_path,
+            markdown_href,
+            alt_text: stem,
+            copied: true,
+        });
+    }
+
+    // Case 2: Raw image bytes from clipboard screenshot or browser drop
+    let b64 = base64_data
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "未提供有效的图片路径或图片数据".to_string())?;
+    let bytes = decode_standard_base64(b64)?;
+    if bytes.is_empty() {
+        return Err("剪贴板图片数据为空".to_string());
+    }
+
+    let raw_name = suggested_name.unwrap_or("").trim();
+    let parsed_name = Path::new(raw_name);
+    let parsed_ext = parsed_name
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("png")
+        .to_ascii_lowercase();
+    let ext = if is_supported_image_extension(&parsed_ext) {
+        parsed_ext
+    } else {
+        "png".to_string()
+    };
+
+    let raw_stem = parsed_name
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .trim();
+    let is_generic_paste = raw_stem.is_empty()
+        || raw_stem.eq_ignore_ascii_case("image")
+        || raw_stem.eq_ignore_ascii_case("clipboard")
+        || raw_stem.eq_ignore_ascii_case("paste")
+        || raw_stem.eq_ignore_ascii_case("blob");
+
+    let (file_stem, alt_text) = if is_generic_paste {
+        let ts = chrono::Local::now().format("%Y%m%d_%H%M%S");
+        let short_doc: String = sanitize_image_filename_stem(&doc_stem)
+            .chars()
+            .take(24)
+            .collect();
+        (format!("{short_doc}_{ts}"), "图片说明".to_string())
+    } else {
+        (raw_stem.to_string(), raw_stem.to_string())
+    };
+
+    let assets_dir = choose_markdown_assets_dir(&doc_dir);
+    std::fs::create_dir_all(&assets_dir).map_err(|e| format!("无法创建图片资源目录：{e}"))?;
+    let dest_path = pick_unique_image_dest(&assets_dir, &file_stem, &ext, Some(&bytes));
+    if !dest_path.exists() {
+        std::fs::write(&dest_path, &bytes).map_err(|e| format!("保存剪贴板图片失败：{e}"))?;
+    }
+    if let Some(srv) = server {
+        srv.authorize_dir(&assets_dir);
+        srv.authorize_file_context(&dest_path);
+    }
+
+    let saved_path = normalize_windows_path(&dest_path.to_string_lossy());
+    let slash_path = to_slash_path(&dest_path);
+    let relative_path =
+        compute_relative_posix_path(&doc_dir, &dest_path).unwrap_or_else(|| slash_path.clone());
+    let markdown_href = encode_markdown_image_href(&relative_path);
+
+    Ok(InsertedMarkdownImage {
+        saved_path,
+        slash_path,
+        relative_path,
+        markdown_href,
+        alt_text,
+        copied: true,
+    })
+}
+
+#[tauri::command]
+pub async fn import_markdown_image(
+    markdown_path: String,
+    source_path: Option<String>,
+    base64_data: Option<String>,
+    suggested_name: Option<String>,
+    copy_mode: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<InsertedMarkdownImage, String> {
+    let server = state.prism.asset_server.clone();
+    let mode = copy_mode.unwrap_or_else(|| "smart".to_string());
+    run_blocking(move || {
+        import_markdown_image_internal(
+            &markdown_path,
+            source_path.as_deref(),
+            base64_data.as_deref(),
+            suggested_name.as_deref(),
+            &mode,
+            Some(&server),
+        )
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn import_clipboard_markdown_images(
+    markdown_path: String,
+    copy_mode: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<Vec<InsertedMarkdownImage>, String> {
+    #[cfg(windows)]
+    {
+        let server = state.prism.asset_server.clone();
+        let mode = copy_mode.unwrap_or_else(|| "smart".to_string());
+        run_blocking(move || {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+            let script = r#"
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+if ([System.Windows.Forms.Clipboard]::ContainsFileDropList()) {
+  $files = [System.Windows.Forms.Clipboard]::GetFileDropList()
+  foreach ($f in $files) {
+    if ($f) { [Console]::WriteLine('FILE:' + $f) }
+  }
+} elseif ([System.Windows.Forms.Clipboard]::ContainsImage()) {
+  $img = [System.Windows.Forms.Clipboard]::GetImage()
+  if ($null -ne $img) {
+    $ms = New-Object System.IO.MemoryStream
+    $img.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png)
+    [Console]::WriteLine('PNG_B64:' + [Convert]::ToBase64String($ms.ToArray()))
+    $ms.Dispose()
+    $img.Dispose()
+  }
+}
+"#;
+            let output = std::process::Command::new("powershell.exe")
+                .args(["-NoProfile", "-NonInteractive", "-STA", "-Command", script])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .map_err(|e| format!("读取系统剪贴板失败：{e}"))?;
+
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let mut inserted = Vec::new();
+            for line in stdout.lines() {
+                if let Some(file_str) = line.strip_prefix("FILE:") {
+                    let p = Path::new(file_str.trim());
+                    let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
+                    if p.is_file() && is_supported_image_extension(ext) {
+                        inserted.push(import_markdown_image_internal(
+                            &markdown_path,
+                            Some(file_str.trim()),
+                            None,
+                            None,
+                            &mode,
+                            Some(&server),
+                        )?);
+                    }
+                } else if let Some(b64) = line.strip_prefix("PNG_B64:") {
+                    let trimmed = b64.trim();
+                    if !trimmed.is_empty() {
+                        inserted.push(import_markdown_image_internal(
+                            &markdown_path,
+                            None,
+                            Some(trimmed),
+                            Some("image.png"),
+                            &mode,
+                            Some(&server),
+                        )?);
+                    }
+                }
+            }
+            Ok(inserted)
+        })
+        .await
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (markdown_path, copy_mode, state);
+        Ok(Vec::new())
+    }
 }
 
 #[tauri::command]
@@ -2639,6 +3104,154 @@ mod tests {
             fallback,
             ExplorerRevealAction::OpenDir(sanitize_explorer_path(&sub.to_string_lossy()))
         );
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn import_markdown_image_smart_copies_external_reuses_local_and_deduplicates() {
+        let tmp_root = std::env::temp_dir().join(format!(
+            "docprism_md_img_test_{}",
+            uuid::Uuid::new_v4()
+        ));
+        let doc_dir = tmp_root.join("paper");
+        let figures_dir = doc_dir.join("figures");
+        let external_dir = tmp_root.join("desktop_exports");
+        std::fs::create_dir_all(&figures_dir).expect("create figures");
+        std::fs::create_dir_all(&external_dir).expect("create external");
+
+        let md_file = doc_dir.join("chapter1.md");
+        std::fs::write(&md_file, "# Chapter 1\n").expect("write md");
+
+        let local_img = figures_dir.join("existing chart.png");
+        std::fs::write(&local_img, b"PNG_LOCAL_BYTES").expect("write local img");
+
+        let ext_img = external_dir.join("plot (1).png");
+        std::fs::write(&ext_img, b"PNG_EXT_V1").expect("write ext img v1");
+
+        // 1. Smart mode on external image -> copies into doc_dir/images/ and percent-encodes spaces/parens
+        let first = import_markdown_image_internal(
+            &md_file.to_string_lossy(),
+            Some(&ext_img.to_string_lossy()),
+            None,
+            None,
+            "smart",
+            None,
+        )
+        .expect("import external image v1");
+        assert!(first.copied);
+        assert_eq!(first.relative_path, "images/plot (1).png");
+        assert_eq!(first.markdown_href, "images/plot%20%281%29.png");
+        assert_eq!(first.alt_text, "plot (1)");
+        assert!(Path::new(&first.saved_path).is_file());
+
+        // 2. Re-importing identical bytes reuses existing file without creating _2 duplicate
+        let dup = import_markdown_image_internal(
+            &md_file.to_string_lossy(),
+            Some(&ext_img.to_string_lossy()),
+            None,
+            None,
+            "smart",
+            None,
+        )
+        .expect("re-import identical bytes");
+        assert_eq!(dup.relative_path, "images/plot (1).png");
+
+        // 3. Importing different bytes with the same filename allocates _2 suffix
+        std::fs::write(&ext_img, b"PNG_EXT_V2_DIFFERENT").expect("write ext img v2");
+        let second = import_markdown_image_internal(
+            &md_file.to_string_lossy(),
+            Some(&ext_img.to_string_lossy()),
+            None,
+            None,
+            "smart",
+            None,
+        )
+        .expect("import modified image with same name");
+        assert!(second.copied);
+        assert_eq!(second.relative_path, "images/plot (1)_2.png");
+        assert_eq!(second.markdown_href, "images/plot%20%281%29_2.png");
+
+        // 4. Smart mode on an image already inside doc_dir -> reuses relative path without copying
+        let reused = import_markdown_image_internal(
+            &md_file.to_string_lossy(),
+            Some(&local_img.to_string_lossy()),
+            None,
+            None,
+            "smart",
+            None,
+        )
+        .expect("reuse local project image");
+        assert!(!reused.copied);
+        assert_eq!(reused.relative_path, "figures/existing chart.png");
+        assert_eq!(reused.markdown_href, "figures/existing%20chart.png");
+        assert_eq!(reused.alt_text, "existing chart");
+
+        // 5. Clipboard base64 screenshot -> decoded and saved into images/ with default caption
+        let pasted = import_markdown_image_internal(
+            &md_file.to_string_lossy(),
+            None,
+            Some("iVBORw0KGgo="),
+            Some("image.png"),
+            "smart",
+            None,
+        )
+        .expect("import clipboard base64 png");
+        assert!(pasted.copied);
+        assert!(pasted.relative_path.starts_with("images/"));
+        assert!(pasted.relative_path.ends_with(".png"));
+        assert_eq!(pasted.alt_text, "图片说明");
+        let saved_bytes = std::fs::read(&pasted.saved_path).expect("read saved clipboard png");
+        assert_eq!(saved_bytes, vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn import_markdown_image_prefers_existing_assets_dir_and_relative_only_mode() {
+        let tmp_root = std::env::temp_dir().join(format!(
+            "docprism_md_assets_test_{}",
+            uuid::Uuid::new_v4()
+        ));
+        let doc_dir = tmp_root.join("docs");
+        let assets_dir = doc_dir.join("assets");
+        let sibling_dir = tmp_root.join("shared_figs");
+        std::fs::create_dir_all(&assets_dir).expect("create assets");
+        std::fs::create_dir_all(&sibling_dir).expect("create sibling_figs");
+
+        let md_file = doc_dir.join("notes.md");
+        std::fs::write(&md_file, "# Notes\n").expect("write md");
+
+        let ext_img = sibling_dir.join("diagram.webp");
+        std::fs::write(&ext_img, b"WEBP_DATA").expect("write webp");
+
+        // Existing assets/ directory should be reused instead of creating a new images/ directory
+        let copied = import_markdown_image_internal(
+            &md_file.to_string_lossy(),
+            Some(&ext_img.to_string_lossy()),
+            None,
+            None,
+            "smart",
+            None,
+        )
+        .expect("copy into existing assets dir");
+        assert!(copied.copied);
+        assert_eq!(copied.relative_path, "assets/diagram.webp");
+        assert!(!doc_dir.join("images").exists());
+
+        // relative_only mode should NOT copy external file, emitting ../shared_figs/diagram.webp
+        let rel_only = import_markdown_image_internal(
+            &md_file.to_string_lossy(),
+            Some(&ext_img.to_string_lossy()),
+            None,
+            None,
+            "relative_only",
+            None,
+        )
+        .expect("relative_only reference");
+        assert!(!rel_only.copied);
+        assert_eq!(rel_only.relative_path, "../shared_figs/diagram.webp");
+        assert_eq!(rel_only.markdown_href, "../shared_figs/diagram.webp");
 
         let _ = std::fs::remove_dir_all(&tmp_root);
     }

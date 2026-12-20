@@ -71,6 +71,49 @@ describe('ImagePane zoom behavior', () => {
     fireEvent.doubleClick(img);
     expect(screen.getByText('适应')).toBeTruthy();
   });
+
+  it('uses true 1:1 physical pixels on HiDPI screens (e.g. 175% DPI) and exposes 1:1 and 超清 controls for PNGs', () => {
+    const prevDpr = window.devicePixelRatio;
+    Object.defineProperty(window, 'devicePixelRatio', {
+      value: 1.75,
+      configurable: true,
+    });
+
+    try {
+      render(
+        <ImagePane
+          filePath={'D:\\huangjunjie\\figs\\pilot_fig2_unseen_700A_visual_pk.png'}
+          slashPath="D:/huangjunjie/figs/pilot_fig2_unseen_700A_visual_pk.png"
+          name="pilot_fig2_unseen_700A_visual_pk.png"
+          sizeBytes={1039000}
+          assetBaseUrl="http://127.0.0.1:45678"
+        />
+      );
+
+      const img = screen.getByAltText(
+        'pilot_fig2_unseen_700A_visual_pk.png'
+      ) as HTMLImageElement;
+      expect(img.getAttribute('crossorigin')).toBe('anonymous');
+
+      Object.defineProperty(img, 'naturalWidth', { value: 5433, configurable: true });
+      Object.defineProperty(img, 'naturalHeight', { value: 2914, configurable: true });
+      fireEvent.load(img);
+
+      expect(screen.getByText('5433 × 2914')).toBeTruthy();
+      expect(document.querySelector('[data-image-sharp-toggle="true"]')).toBeTruthy();
+
+      // Click 1:1 -> renders at 5433 / 1.75 CSS px (true 1:1 physical pixels, avoiding 175% upscaling blur)
+      fireEvent.click(screen.getByRole('button', { name: '1:1' }));
+      expect(screen.getByText('100%')).toBeTruthy();
+      expect(parseFloat(img.style.width)).toBeCloseTo(5433 / 1.75, 1);
+      expect(parseFloat(img.style.height)).toBeCloseTo(2914 / 1.75, 1);
+    } finally {
+      Object.defineProperty(window, 'devicePixelRatio', {
+        value: prevDpr,
+        configurable: true,
+      });
+    }
+  });
 });
 
 describe('ImagePane keyboard and gallery navigation', () => {

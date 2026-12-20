@@ -40,6 +40,9 @@ export interface UserPreferences {
   globalHotkeyEnabled?: boolean;
   globalHotkey?: string;
   archivedConversationsDir?: string | null;
+  markdownZoom?: number;
+  markdownWidthPx?: number | null;
+  markdownMarginPx?: number;
 }
 
 export interface RuntimeProfile {
@@ -105,6 +108,17 @@ export interface SaveResult {
   name: string;
   sizeBytes: number;
   modifiedMs: number;
+}
+
+export type MarkdownImageCopyMode = 'smart' | 'always_copy' | 'relative_only';
+
+export interface InsertedMarkdownImage {
+  savedPath: string;
+  slashPath: string;
+  relativePath: string;
+  markdownHref: string;
+  altText: string;
+  copied: boolean;
 }
 
 export interface FormatCodeResult {

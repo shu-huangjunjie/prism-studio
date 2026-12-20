@@ -38,6 +38,14 @@ fn default_global_hotkey() -> String {
     "Ctrl+Alt+Space".to_string()
 }
 
+fn default_markdown_zoom() -> f64 {
+    1.0
+}
+
+fn default_markdown_margin_px() -> u32 {
+    28
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UserPreferences {
@@ -66,6 +74,12 @@ pub struct UserPreferences {
     pub global_hotkey: String,
     #[serde(default)]
     pub archived_conversations_dir: Option<String>,
+    #[serde(default = "default_markdown_zoom")]
+    pub markdown_zoom: f64,
+    #[serde(default)]
+    pub markdown_width_px: Option<u32>,
+    #[serde(default = "default_markdown_margin_px")]
+    pub markdown_margin_px: u32,
 }
 
 impl Default for UserPreferences {
@@ -93,6 +107,9 @@ impl Default for UserPreferences {
             global_hotkey_enabled: true,
             global_hotkey: default_global_hotkey(),
             archived_conversations_dir: None,
+            markdown_zoom: default_markdown_zoom(),
+            markdown_width_px: None,
+            markdown_margin_px: default_markdown_margin_px(),
         }
     }
 }
@@ -192,6 +209,9 @@ mod tests {
         assert_eq!(prefs.theme, "dark");
         assert_eq!(prefs.saved_workspaces.len(), 0);
         assert_eq!(prefs.active_workspace_id, None);
+        assert!((prefs.markdown_zoom - 1.0).abs() < f64::EPSILON);
+        assert_eq!(prefs.markdown_width_px, None);
+        assert_eq!(prefs.markdown_margin_px, 28);
     }
 
     #[test]
