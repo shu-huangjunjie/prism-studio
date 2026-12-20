@@ -655,6 +655,8 @@ pub fn run() {
             prism::commands::pick_document_file,
             prism::commands::pick_image_files,
             prism::commands::pick_save_document,
+            prism::commands::pick_save_pdf_file,
+            prism::commands::export_markdown_to_pdf,
             prism::commands::import_markdown_image,
             prism::commands::import_clipboard_markdown_images,
             prism::commands::inspect_path,

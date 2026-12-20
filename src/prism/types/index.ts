@@ -545,3 +545,28 @@ export type AgentStreamEvent =
       sessionId?: string | null;
       message: string;
     };
+
+export type MarkdownPdfPageSize = 'A4' | 'Letter' | 'A3';
+export type MarkdownPdfOrientation = 'portrait' | 'landscape';
+export type MarkdownPdfMargins = 'narrow' | 'standard' | 'wide';
+export type MarkdownPdfTheme = 'light' | 'sepia' | 'dark';
+
+export interface MarkdownPdfExportOptions {
+  pageSize: MarkdownPdfPageSize;
+  orientation: MarkdownPdfOrientation;
+  margins: MarkdownPdfMargins;
+  theme: MarkdownPdfTheme;
+  scalePercent: number;
+  showPageNumbers: boolean;
+  showHeaderTitle: boolean;
+  openAfterExport: boolean;
+}
+
+export interface ExportMarkdownPdfResult {
+  pdfPath: string;
+  slashPath: string;
+  fileName: string;
+  sizeBytes: number;
+  engineName: string;
+  elapsedMs: number;
+}

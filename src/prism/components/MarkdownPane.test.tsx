@@ -11,6 +11,9 @@ let mockIsTauri = false;
 const mockReadMarkdownDocument = vi.fn();
 const mockSaveTextDocument = vi.fn();
 const mockPickSaveDocument = vi.fn();
+const mockPickSavePdfFile = vi.fn();
+const mockExportMarkdownToPdf = vi.fn();
+const mockRevealInExplorer = vi.fn();
 const mockPickImageFiles = vi.fn();
 const mockImportMarkdownImage = vi.fn();
 const mockImportClipboardMarkdownImages = vi.fn();
@@ -20,6 +23,9 @@ vi.mock('@/api/client', () => ({
   readMarkdownDocument: (...args: unknown[]) => mockReadMarkdownDocument(...args),
   saveTextDocument: (...args: unknown[]) => mockSaveTextDocument(...args),
   pickSaveDocument: (...args: unknown[]) => mockPickSaveDocument(...args),
+  pickSavePdfFile: (...args: unknown[]) => mockPickSavePdfFile(...args),
+  exportMarkdownToPdf: (...args: unknown[]) => mockExportMarkdownToPdf(...args),
+  revealInExplorer: (...args: unknown[]) => mockRevealInExplorer(...args),
   pickImageFiles: (...args: unknown[]) => mockPickImageFiles(...args),
   importMarkdownImage: (...args: unknown[]) => mockImportMarkdownImage(...args),
   importClipboardMarkdownImages: (...args: unknown[]) =>
@@ -149,9 +155,10 @@ describe('MarkdownPane native edit, split live preview, and direct save', () => 
     }));
   });
 
-  function renderPane(onDirtyChange = vi.fn()) {
+  function renderPane(onDirtyChange = vi.fn(), onOpenLocalPath = vi.fn()) {
     return {
       onDirtyChange,
+      onOpenLocalPath,
       ...render(
         <MarkdownPane
           tabId={'D:\\thesis\\口播逐字稿.md'}
@@ -161,7 +168,7 @@ describe('MarkdownPane native edit, split live preview, and direct save', () => 
           fontSize={16}
           contentWidth="comfortable"
           isActive
-          onOpenLocalPath={vi.fn()}
+          onOpenLocalPath={onOpenLocalPath}
           runtimes={[]}
           preferredPython={null}
           onChangePreferredPython={vi.fn()}
@@ -622,5 +629,90 @@ describe('MarkdownPane native edit, split live preview, and direct save', () => 
     await waitFor(() => {
       expect(editor.value).toContain('![fig1](../exports/fig1.png)');
     });
+  });
+
+  it('exports Markdown directly to PDF via Save-As picker and same-directory quick export with quick-open banner', async () => {
+    mockIsTauri = true;
+    mockPickSavePdfFile.mockResolvedValueOnce('D:\\exports\\自定义导出.pdf');
+    mockExportMarkdownToPdf.mockImplementation(
+      async (params: { outputPdfPath: string }) => {
+        const clean = params.outputPdfPath.replace(/\\/g, '/');
+        return {
+          pdfPath: params.outputPdfPath,
+          slashPath: clean,
+          fileName: clean.split('/').pop() || 'out.pdf',
+          sizeBytes: 64200,
+          engineName: 'Microsoft Edge',
+          elapsedMs: 820,
+        };
+      }
+    );
+
+    const { onOpenLocalPath } = renderPane();
+    expect(await screen.findByText('原始正文内容。')).toBeTruthy();
+
+    // Make an unsaved edit in split mode so we verify PDF export captures latest draft content
+    fireEvent.click(document.querySelector('[data-md-mode="split"]') as HTMLElement);
+    const editor = (await screen.findByTestId('mock-md-editor')) as HTMLTextAreaElement;
+    fireEvent.change(editor, {
+      target: { value: '# 第 1 页\n\n未保存但最新润色的 PDF 正文。' },
+    });
+
+    // Open Export PDF popover & customize options
+    fireEvent.click(document.querySelector('[data-md-export-pdf-btn="true"]') as HTMLElement);
+    expect(document.querySelector('[data-md-export-pdf-popover="true"]')).toBeTruthy();
+
+    fireEvent.click(document.querySelector('[data-md-pdf-size="Letter"]') as HTMLElement);
+    fireEvent.click(
+      document.querySelector('[data-md-pdf-orientation="landscape"]') as HTMLElement
+    );
+    fireEvent.click(document.querySelector('[data-md-pdf-theme="sepia"]') as HTMLElement);
+
+    // 1. Export via native Save PDF dialog
+    fireEvent.click(document.querySelector('[data-md-export-pdf-pick="true"]') as HTMLElement);
+
+    await waitFor(() => {
+      expect(mockPickSavePdfFile).toHaveBeenCalledWith('D:\\thesis', '口播逐字稿.pdf');
+      expect(mockExportMarkdownToPdf).toHaveBeenCalledTimes(1);
+    });
+
+    const firstCall = mockExportMarkdownToPdf.mock.calls[0][0] as {
+      htmlDocument: string;
+      outputPdfPath: string;
+      markdownPath: string;
+    };
+    expect(firstCall.outputPdfPath).toBe('D:\\exports\\自定义导出.pdf');
+    expect(firstCall.markdownPath).toBe('D:\\thesis\\口播逐字稿.md');
+    expect(firstCall.htmlDocument).toContain('未保存但最新润色的 PDF 正文。');
+    expect(firstCall.htmlDocument).toContain('size: Letter landscape;');
+    expect(firstCall.htmlDocument).toContain('data-theme="sepia"');
+
+    // Success banner appears with Open in Workbench + Reveal in Explorer actions
+    await waitFor(() => {
+      const banner = document.querySelector('[data-md-exported-pdf-banner="true"]');
+      expect(banner?.textContent).toContain('自定义导出.pdf');
+    });
+    fireEvent.click(document.querySelector('[data-md-exported-pdf-open="true"]') as HTMLElement);
+    expect(onOpenLocalPath).toHaveBeenCalledWith('D:\\exports\\自定义导出.pdf');
+
+    fireEvent.click(
+      document.querySelector('[data-md-exported-pdf-reveal="true"]') as HTMLElement
+    );
+    expect(mockRevealInExplorer).toHaveBeenCalledWith('D:\\exports\\自定义导出.pdf');
+
+    // 2. Quick one-click export to sibling directory (no Save dialog needed)
+    fireEvent.click(document.querySelector('[data-md-export-pdf-btn="true"]') as HTMLElement);
+    fireEvent.click(
+      document.querySelector('[data-md-export-pdf-quick="true"]') as HTMLElement
+    );
+
+    await waitFor(() => {
+      expect(mockExportMarkdownToPdf).toHaveBeenCalledTimes(2);
+    });
+    expect(mockPickSavePdfFile).toHaveBeenCalledTimes(1);
+    const secondCall = mockExportMarkdownToPdf.mock.calls[1][0] as {
+      outputPdfPath: string;
+    };
+    expect(secondCall.outputPdfPath).toBe('D:\\thesis\\口播逐字稿.pdf');
   });
 });

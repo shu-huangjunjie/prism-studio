@@ -280,3 +280,86 @@ fn show_save_dialog(
         Ok(Some(normalize_windows_path(&path_str?)))
     }
 }
+
+pub fn pick_save_pdf(
+    owner: isize,
+    initial_dir: String,
+    default_name: String,
+) -> Result<Option<String>, String> {
+    std::thread::Builder::new()
+        .name("docprism-save-pdf-picker".into())
+        .spawn(move || {
+            unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }
+                .ok()
+                .map_err(|e| format!("无法初始化 PDF 保存窗口：{e}"))?;
+            let _apt = ComApartment;
+            show_save_pdf_dialog(owner, &initial_dir, &default_name)
+                .map_err(|e| format!("选择 PDF 保存路径失败：{e}"))
+        })
+        .map_err(|e| format!("无法启动 PDF 保存对话框线程：{e}"))?
+        .join()
+        .map_err(|_| "PDF 保存对话框异常退出".to_string())?
+}
+
+fn show_save_pdf_dialog(
+    owner: isize,
+    initial_dir: &str,
+    default_name: &str,
+) -> windows::core::Result<Option<String>> {
+    unsafe {
+        let dialog: IFileSaveDialog =
+            CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER)?;
+        dialog.SetOptions(
+            dialog.GetOptions()? | FOS_FORCEFILESYSTEM | FOS_OVERWRITEPROMPT | FOS_NOCHANGEDIR,
+        )?;
+        dialog.SetTitle(w!("导出为 PDF 文件"))?;
+        dialog.SetOkButtonLabel(w!("导出 PDF"))?;
+
+        let filters = [
+            COMDLG_FILTERSPEC {
+                pszName: PCWSTR(w!("PDF 文档 (*.pdf)").as_ptr()),
+                pszSpec: PCWSTR(w!("*.pdf").as_ptr()),
+            },
+            COMDLG_FILTERSPEC {
+                pszName: PCWSTR(w!("所有文件 (*.*)").as_ptr()),
+                pszSpec: PCWSTR(w!("*.*").as_ptr()),
+            },
+        ];
+        let _ = dialog.SetFileTypes(&filters);
+        let _ = dialog.SetFileTypeIndex(1);
+        let _ = dialog.SetDefaultExtension(w!("pdf"));
+
+        let normalized_name = if default_name.trim().is_empty() {
+            "document.pdf".to_string()
+        } else if default_name.to_ascii_lowercase().ends_with(".pdf") {
+            default_name.trim().to_string()
+        } else {
+            format!("{}.pdf", default_name.trim())
+        };
+        let _ = dialog.SetFileName(&HSTRING::from(&normalized_name));
+
+        if !initial_dir.is_empty() {
+            if let Ok(folder) =
+                SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(initial_dir), None)
+            {
+                let _ = dialog.SetFolder(&folder);
+            }
+        }
+        if let Err(err) = dialog.Show(Some(HWND(owner as *mut _))) {
+            return if err.code() == HRESULT::from_win32(ERROR_CANCELLED.0) {
+                Ok(None)
+            } else {
+                Err(err)
+            };
+        }
+        let item = dialog.GetResult()?;
+        let raw_path = item.GetDisplayName(SIGDN_FILESYSPATH)?;
+        let path_str = raw_path.to_string();
+        CoTaskMemFree(Some(raw_path.0.cast()));
+        let mut final_path = normalize_windows_path(&path_str?);
+        if !final_path.to_ascii_lowercase().ends_with(".pdf") {
+            final_path.push_str(".pdf");
+        }
+        Ok(Some(final_path))
+    }
+}

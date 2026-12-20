@@ -13,6 +13,7 @@ import type {
   BootstrapPayload,
   CompletionSymbolItem,
   ContextMenuStatus,
+  ExportMarkdownPdfResult,
   ExternalModuleSymbols,
   FileDescriptor,
   FileTextPreviewPayload,
@@ -187,6 +188,41 @@ export async function pickSaveDocument(
   return invoke<string | null>('pick_save_document', {
     initialDir: initialDir ?? null,
     defaultName: defaultName ?? 'untitled.py',
+  });
+}
+
+export async function pickSavePdfFile(
+  initialDir?: string | null,
+  defaultName?: string
+): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<string | null>('pick_save_pdf_file', {
+    initialDir: initialDir ?? null,
+    defaultName: defaultName ?? 'document.pdf',
+  });
+}
+
+export async function exportMarkdownToPdf(params: {
+  htmlDocument: string;
+  outputPdfPath: string;
+  markdownPath?: string | null;
+}): Promise<ExportMarkdownPdfResult> {
+  if (!isTauriRuntime()) {
+    const clean = params.outputPdfPath.replace(/\\/g, '/');
+    const fileName = clean.split('/').pop() || 'document.pdf';
+    return {
+      pdfPath: params.outputPdfPath,
+      slashPath: clean,
+      fileName,
+      sizeBytes: Math.max(4096, params.htmlDocument.length),
+      engineName: 'Mock PDF Engine',
+      elapsedMs: 120,
+    };
+  }
+  return invoke<ExportMarkdownPdfResult>('export_markdown_to_pdf', {
+    htmlDocument: params.htmlDocument,
+    outputPdfPath: params.outputPdfPath,
+    markdownPath: params.markdownPath ?? null,
   });
 }
 

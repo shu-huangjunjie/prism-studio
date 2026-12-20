@@ -442,6 +442,57 @@ pub async fn pick_save_document(
 }
 
 #[tauri::command]
+pub async fn pick_save_pdf_file(
+    window: WebviewWindow,
+    initial_dir: Option<String>,
+    default_name: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<Option<String>, String> {
+    #[cfg(windows)]
+    {
+        let hwnd = window.hwnd().map(|h| h.0 as isize).unwrap_or(0);
+        let dir = initial_dir.unwrap_or_default();
+        let def_name = default_name.unwrap_or_else(|| "document.pdf".into());
+        let server = state.prism.asset_server.clone();
+        run_blocking(move || {
+            let picked = super::dialogs::pick_save_pdf(hwnd, dir, def_name)?;
+            if let Some(ref p) = picked {
+                server.authorize_file_context(Path::new(p));
+            }
+            Ok(picked)
+        })
+        .await
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (window, initial_dir, default_name, state);
+        Err("当前仅支持 Windows 原生对话框".into())
+    }
+}
+
+#[tauri::command]
+pub async fn export_markdown_to_pdf(
+    html_document: String,
+    output_pdf_path: String,
+    markdown_path: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<super::markdown_pdf::ExportMarkdownPdfResult, String> {
+    let server = state.prism.asset_server.clone();
+    run_blocking(move || {
+        if let Some(ref md_p) = markdown_path {
+            let cleaned_md = normalize_windows_path(md_p);
+            if !cleaned_md.is_empty() {
+                server.authorize_file_context(Path::new(&cleaned_md));
+            }
+        }
+        let result = super::markdown_pdf::export_html_to_pdf(&html_document, &output_pdf_path)?;
+        server.authorize_file_context(Path::new(&result.pdf_path));
+        Ok(result)
+    })
+    .await
+}
+
+#[tauri::command]
 pub async fn inspect_path(
     path: String,
     state: State<'_, AppState>,

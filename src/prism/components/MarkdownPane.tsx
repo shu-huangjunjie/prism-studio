@@ -21,6 +21,7 @@ import {
   Copy,
   Eye,
   FileCode2,
+  FileDown,
   FolderOpen,
   Globe,
   Heading1,
@@ -55,13 +56,16 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import {
+  exportMarkdownToPdf,
   importClipboardMarkdownImages,
   importMarkdownImage,
   isTauriRuntime,
   openInContextVault,
   pickImageFiles,
   pickSaveDocument,
+  pickSavePdfFile,
   readMarkdownDocument,
+  revealInExplorer,
   saveTextDocument,
 } from '@/api/client';
 import type { CodeJumpTarget } from '@/components/CodeEditorPane';
@@ -69,9 +73,15 @@ import type { MarkdownEditorHandle } from '@/components/MarkdownSourceEditor';
 import type { EditorCursorStatus } from '@/components/StatusBar';
 import type {
   ContentWidth,
+  ExportMarkdownPdfResult,
   HeadingItem,
   MarkdownDocument,
   MarkdownImageCopyMode,
+  MarkdownPdfExportOptions,
+  MarkdownPdfMargins,
+  MarkdownPdfOrientation,
+  MarkdownPdfPageSize,
+  MarkdownPdfTheme,
   RuntimeProfile,
   SaveResult,
   ThemeMode,
@@ -87,6 +97,13 @@ import {
   PRISM_SIDEBAR_FILE_MIME,
   readBlobAsBase64,
 } from '@/utils/markdownImageUtils';
+import {
+  buildMarkdownPdfHtml,
+  loadMarkdownPdfOptions,
+  saveMarkdownPdfOptions,
+  suggestPdfFileName,
+  suggestSiblingPdfPath,
+} from '@/utils/markdownPdfExport';
 import { renderMarkdownToHtml } from '@/utils/markdownRenderer';
 import { formatFileSize, slashToWindowsPath } from '@/utils/pathUtils';
 import { isStaticRasterImagePath } from '@/utils/sharpImageRenderer';
@@ -406,6 +423,15 @@ export const MarkdownPane: React.FC<MarkdownPaneProps> = ({
   const [imageAltDraft, setImageAltDraft] = useState('');
   const [editorDragActive, setEditorDragActive] = useState(false);
 
+  // Direct Markdown -> PDF export popover & status state
+  const [pdfPopoverOpen, setPdfPopoverOpen] = useState(false);
+  const [isExportingPdf, setIsExportingPdf] = useState(false);
+  const [pdfOptions, setPdfOptions] = useState<MarkdownPdfExportOptions>(
+    loadMarkdownPdfOptions
+  );
+  const [exportedPdfBanner, setExportedPdfBanner] =
+    useState<ExportMarkdownPdfResult | null>(null);
+
   useEffect(() => {
     setLocalContentWidth(contentWidth);
   }, [contentWidth]);
@@ -454,6 +480,7 @@ export const MarkdownPane: React.FC<MarkdownPaneProps> = ({
   const containerRef = useRef<HTMLDivElement>(null);
   const zoomSurfaceRef = useRef<HTMLDivElement>(null);
   const layoutPopoverRef = useRef<HTMLDivElement>(null);
+  const pdfPopoverRef = useRef<HTMLDivElement>(null);
   const imagePopoverRef = useRef<HTMLDivElement>(null);
   const imageTriggerRef = useRef<HTMLButtonElement>(null);
   const hiddenImageInputRef = useRef<HTMLInputElement>(null);
@@ -790,6 +817,7 @@ export const MarkdownPane: React.FC<MarkdownPaneProps> = ({
       const slashDir = (defaultSaveDir || '').replace(/\\/g, '/');
       setError(null);
       setSaveError(null);
+      setExportedPdfBanner(null);
       setExternalChangedOnDisk(false);
       setDoc({
         name: initialName || '未命名文档.md',
@@ -813,6 +841,7 @@ export const MarkdownPane: React.FC<MarkdownPaneProps> = ({
     let cancelled = false;
     setError(null);
     setSaveError(null);
+    setExportedPdfBanner(null);
     setExternalChangedOnDisk(false);
 
     readMarkdownDocument(filePath)
@@ -1610,6 +1639,30 @@ export const MarkdownPane: React.FC<MarkdownPaneProps> = ({
     }
   }, [layoutPopoverOpen, viewMode]);
 
+  // Close export-PDF popover on outside click or Escape
+  useEffect(() => {
+    if (!pdfPopoverOpen) return;
+    const onMouseDown = (e: MouseEvent) => {
+      if (
+        pdfPopoverRef.current &&
+        !pdfPopoverRef.current.contains(e.target as Node)
+      ) {
+        setPdfPopoverOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setPdfPopoverOpen(false);
+      }
+    };
+    window.addEventListener('mousedown', onMouseDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('mousedown', onMouseDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [pdfPopoverOpen]);
+
   // Close insert-image popover on outside click, Escape, or leaving editor modes
   useEffect(() => {
     if (!imagePopoverOpen) return;
@@ -1658,6 +1711,92 @@ export const MarkdownPane: React.FC<MarkdownPaneProps> = ({
       // ignore
     }
   }, []);
+
+  const updatePdfOptions = useCallback(
+    (patch: Partial<MarkdownPdfExportOptions>) => {
+      setPdfOptions((prev) => {
+        const next = { ...prev, ...patch };
+        saveMarkdownPdfOptions(next);
+        return next;
+      });
+    },
+    []
+  );
+
+  const handleExportPdf = useCallback(
+    async (mode: 'pick' | 'same-dir') => {
+      if (isExportingPdf) return;
+      const docName = doc?.name || initialName || 'document.md';
+      const defaultPdfName = suggestPdfFileName(docName);
+      const initialDir = doc?.parentSlashPath
+        ? slashToWindowsPath(doc.parentSlashPath)
+        : defaultSaveDir ?? null;
+
+      let outputPdfPath: string | null = null;
+      if (mode === 'same-dir' && !isScratchpad && doc?.path) {
+        outputPdfPath = suggestSiblingPdfPath(doc.path);
+      } else if (isTauriRuntime()) {
+        try {
+          outputPdfPath = await pickSavePdfFile(initialDir, defaultPdfName);
+        } catch (err) {
+          setSaveError(`选择 PDF 保存路径失败：${String(err)}`);
+          return;
+        }
+      } else {
+        outputPdfPath =
+          (!isScratchpad && doc?.path
+            ? suggestSiblingPdfPath(doc.path)
+            : null) || defaultPdfName;
+      }
+
+      if (!outputPdfPath) return;
+
+      setPdfPopoverOpen(false);
+      setIsExportingPdf(true);
+      setSaveError(null);
+      setExportedPdfBanner(null);
+
+      try {
+        const htmlDocument = await buildMarkdownPdfHtml({
+          markdown: draftContentRef.current,
+          docTitle: docName,
+          parentSlashPath: doc?.parentSlashPath || '',
+          assetBaseUrl,
+          options: pdfOptions,
+          cachedMermaidSvgs: mermaidSvgCache,
+        });
+
+        const result = await exportMarkdownToPdf({
+          htmlDocument,
+          outputPdfPath,
+          markdownPath: !isScratchpad && doc?.path ? doc.path : null,
+        });
+
+        setExportedPdfBanner(result);
+        showQuickToast(`已导出 PDF → ${result.fileName}`, 3200);
+        if (pdfOptions.openAfterExport) {
+          onOpenLocalPath(result.pdfPath);
+        }
+      } catch (err) {
+        setSaveError(`导出 PDF 失败：${String(err)}`);
+      } finally {
+        setIsExportingPdf(false);
+      }
+    },
+    [
+      assetBaseUrl,
+      defaultSaveDir,
+      doc?.name,
+      doc?.parentSlashPath,
+      doc?.path,
+      initialName,
+      isExportingPdf,
+      isScratchpad,
+      onOpenLocalPath,
+      pdfOptions,
+      showQuickToast,
+    ]
+  );
 
   const resolveImageTargetMarkdownPath = useCallback((): string | null => {
     if (!isScratchpad && doc?.path) {
@@ -2440,22 +2579,377 @@ export const MarkdownPane: React.FC<MarkdownPaneProps> = ({
             )}
           </button>
 
-          {showPreview && (
+          <div ref={pdfPopoverRef} className="relative">
             <button
               type="button"
-              onClick={() => window.print()}
-              title="打印或导出为 PDF"
-              aria-label="打印或导出 PDF"
-              className="hidden sm:inline-flex p-1.5 rounded-md border hover:opacity-85 transition"
+              data-md-export-pdf-btn="true"
+              disabled={isExportingPdf}
+              onClick={() => setPdfPopoverOpen((v) => !v)}
+              title="将当前 Markdown 文档直接导出为 PDF 文件"
+              aria-label="导出为 PDF"
+              className="flex items-center gap-1 px-2 py-1 rounded-md border text-[11px] font-medium hover:opacity-85 disabled:opacity-60 transition"
               style={{
-                backgroundColor: 'var(--dp-surface)',
-                borderColor: 'var(--dp-border-strong)',
-                color: 'var(--dp-text-secondary)',
+                backgroundColor: pdfPopoverOpen
+                  ? 'var(--dp-accent-soft)'
+                  : 'var(--dp-surface)',
+                borderColor: pdfPopoverOpen
+                  ? 'var(--dp-accent)'
+                  : 'var(--dp-border-strong)',
+                color: pdfPopoverOpen
+                  ? 'var(--dp-accent)'
+                  : 'var(--dp-text-secondary)',
               }}
             >
-              <Printer className="w-3.5 h-3.5" />
+              {isExportingPdf ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <FileDown className="w-3.5 h-3.5" />
+              )}
+              <span className="hidden lg:inline">
+                {isExportingPdf ? '导出中...' : '导出 PDF'}
+              </span>
             </button>
-          )}
+
+            {pdfPopoverOpen && (
+              <div
+                data-md-export-pdf-popover="true"
+                className="absolute right-0 top-full mt-1.5 w-80 max-w-[92vw] rounded-xl border shadow-xl p-3 space-y-2.5 z-40 text-xs"
+                style={{
+                  backgroundColor: 'var(--dp-elevated)',
+                  borderColor: 'var(--dp-border-strong)',
+                  color: 'var(--dp-text)',
+                }}
+              >
+                <div className="flex items-center justify-between">
+                  <span className="font-bold flex items-center gap-1.5">
+                    <FileDown
+                      className="w-3.5 h-3.5"
+                      style={{ color: 'var(--dp-accent)' }}
+                    />
+                    将 Markdown 导出为 PDF
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setPdfPopoverOpen(false)}
+                    className="p-0.5 rounded hover:bg-black/5 dark:hover:bg-white/10"
+                    aria-label="关闭导出 PDF 菜单"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+
+                {/* Page Size & Orientation */}
+                <div className="grid grid-cols-2 gap-2">
+                  <div className="space-y-1">
+                    <div
+                      className="text-[11px] font-medium"
+                      style={{ color: 'var(--dp-text-secondary)' }}
+                    >
+                      页面尺寸
+                    </div>
+                    <div className="grid grid-cols-3 gap-1">
+                      {(['A4', 'Letter', 'A3'] as MarkdownPdfPageSize[]).map(
+                        (size) => (
+                          <button
+                            key={size}
+                            type="button"
+                            data-md-pdf-size={size}
+                            onClick={() => updatePdfOptions({ pageSize: size })}
+                            className={`px-1.5 py-1 rounded-md border text-[10.5px] font-semibold transition ${
+                              pdfOptions.pageSize === size
+                                ? 'bg-blue-600 text-white border-blue-600'
+                                : 'hover:opacity-85'
+                            }`}
+                            style={
+                              pdfOptions.pageSize === size
+                                ? undefined
+                                : {
+                                    backgroundColor: 'var(--dp-surface)',
+                                    borderColor: 'var(--dp-border-strong)',
+                                    color: 'var(--dp-text-secondary)',
+                                  }
+                            }
+                          >
+                            {size}
+                          </button>
+                        )
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="space-y-1">
+                    <div
+                      className="text-[11px] font-medium"
+                      style={{ color: 'var(--dp-text-secondary)' }}
+                    >
+                      纸张方向
+                    </div>
+                    <div className="grid grid-cols-2 gap-1">
+                      {(
+                        [
+                          { id: 'portrait', label: '纵向' },
+                          { id: 'landscape', label: '横向' },
+                        ] as Array<{ id: MarkdownPdfOrientation; label: string }>
+                      ).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          data-md-pdf-orientation={opt.id}
+                          onClick={() =>
+                            updatePdfOptions({ orientation: opt.id })
+                          }
+                          className={`px-1.5 py-1 rounded-md border text-[10.5px] font-semibold transition ${
+                            pdfOptions.orientation === opt.id
+                              ? 'bg-blue-600 text-white border-blue-600'
+                              : 'hover:opacity-85'
+                          }`}
+                          style={
+                            pdfOptions.orientation === opt.id
+                              ? undefined
+                              : {
+                                  backgroundColor: 'var(--dp-surface)',
+                                  borderColor: 'var(--dp-border-strong)',
+                                  color: 'var(--dp-text-secondary)',
+                                }
+                          }
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+
+                {/* Margins */}
+                <div className="space-y-1">
+                  <div
+                    className="text-[11px] font-medium"
+                    style={{ color: 'var(--dp-text-secondary)' }}
+                  >
+                    页边距
+                  </div>
+                  <div className="grid grid-cols-3 gap-1">
+                    {(
+                      [
+                        { id: 'narrow', label: '窄 (10mm)' },
+                        { id: 'standard', label: '标准 (18mm)' },
+                        { id: 'wide', label: '宽 (25mm)' },
+                      ] as Array<{ id: MarkdownPdfMargins; label: string }>
+                    ).map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        data-md-pdf-margin={opt.id}
+                        onClick={() => updatePdfOptions({ margins: opt.id })}
+                        className={`px-1.5 py-1 rounded-md border text-[10.5px] font-medium transition ${
+                          pdfOptions.margins === opt.id
+                            ? 'bg-blue-600 text-white border-blue-600'
+                            : 'hover:opacity-85'
+                        }`}
+                        style={
+                          pdfOptions.margins === opt.id
+                            ? undefined
+                            : {
+                                backgroundColor: 'var(--dp-surface)',
+                                borderColor: 'var(--dp-border-strong)',
+                                color: 'var(--dp-text-secondary)',
+                              }
+                        }
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Theme & Font Scale */}
+                <div className="grid grid-cols-2 gap-2">
+                  <div className="space-y-1">
+                    <div
+                      className="text-[11px] font-medium"
+                      style={{ color: 'var(--dp-text-secondary)' }}
+                    >
+                      导出主题
+                    </div>
+                    <div className="grid grid-cols-3 gap-1">
+                      {(
+                        [
+                          { id: 'light', label: '洁白' },
+                          { id: 'sepia', label: '米黄' },
+                          { id: 'dark', label: '深色' },
+                        ] as Array<{ id: MarkdownPdfTheme; label: string }>
+                      ).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          data-md-pdf-theme={opt.id}
+                          onClick={() => updatePdfOptions({ theme: opt.id })}
+                          className={`px-1 py-1 rounded-md border text-[10.5px] font-medium transition ${
+                            pdfOptions.theme === opt.id
+                              ? 'bg-blue-600 text-white border-blue-600'
+                              : 'hover:opacity-85'
+                          }`}
+                          style={
+                            pdfOptions.theme === opt.id
+                              ? undefined
+                              : {
+                                  backgroundColor: 'var(--dp-surface)',
+                                  borderColor: 'var(--dp-border-strong)',
+                                  color: 'var(--dp-text-secondary)',
+                                }
+                          }
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="space-y-1">
+                    <div
+                      className="text-[11px] font-medium"
+                      style={{ color: 'var(--dp-text-secondary)' }}
+                    >
+                      正文字号
+                    </div>
+                    <div className="grid grid-cols-4 gap-1">
+                      {[90, 100, 110, 125].map((pct) => (
+                        <button
+                          key={pct}
+                          type="button"
+                          data-md-pdf-scale={pct}
+                          onClick={() => updatePdfOptions({ scalePercent: pct })}
+                          className={`px-0.5 py-1 rounded-md border text-[10px] font-medium transition ${
+                            pdfOptions.scalePercent === pct
+                              ? 'bg-blue-600 text-white border-blue-600'
+                              : 'hover:opacity-85'
+                          }`}
+                          style={
+                            pdfOptions.scalePercent === pct
+                              ? undefined
+                              : {
+                                  backgroundColor: 'var(--dp-surface)',
+                                  borderColor: 'var(--dp-border-strong)',
+                                  color: 'var(--dp-text-secondary)',
+                                }
+                          }
+                        >
+                          {pct}%
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+
+                {/* Header / Footer / Auto-open toggles */}
+                <div
+                  className="pt-2 border-t space-y-1.5 text-[11px]"
+                  style={{ borderColor: 'var(--dp-border)' }}
+                >
+                  <label className="flex items-center gap-2 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={pdfOptions.showPageNumbers}
+                      onChange={(e) =>
+                        updatePdfOptions({ showPageNumbers: e.target.checked })
+                      }
+                      className="accent-blue-600"
+                    />
+                    <span>页脚显示页码（第 1 页 / 共 N 页）</span>
+                  </label>
+                  <label className="flex items-center gap-2 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={pdfOptions.showHeaderTitle}
+                      onChange={(e) =>
+                        updatePdfOptions({ showHeaderTitle: e.target.checked })
+                      }
+                      className="accent-blue-600"
+                    />
+                    <span>页眉显示文档标题</span>
+                  </label>
+                  <label className="flex items-center gap-2 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={pdfOptions.openAfterExport}
+                      onChange={(e) =>
+                        updatePdfOptions({ openAfterExport: e.target.checked })
+                      }
+                      className="accent-blue-600"
+                    />
+                    <span>导出后自动在工作台预览 PDF</span>
+                  </label>
+                </div>
+
+                {/* Action buttons */}
+                <div
+                  className="pt-2 border-t space-y-1.5"
+                  style={{ borderColor: 'var(--dp-border)' }}
+                >
+                  <button
+                    type="button"
+                    data-md-export-pdf-pick="true"
+                    disabled={isExportingPdf}
+                    onClick={() => void handleExportPdf('pick')}
+                    className="w-full py-1.5 px-3 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white font-semibold text-[11.5px] flex items-center justify-center gap-1.5 transition"
+                  >
+                    <FileDown className="w-3.5 h-3.5" />
+                    <span>选择保存路径并导出 PDF</span>
+                  </button>
+
+                  {!isScratchpad && doc?.path && (
+                    <button
+                      type="button"
+                      data-md-export-pdf-quick="true"
+                      disabled={isExportingPdf}
+                      onClick={() => void handleExportPdf('same-dir')}
+                      title={`直接导出到同目录：${suggestPdfFileName(
+                        doc.name
+                      )}`}
+                      className="w-full py-1.5 px-3 rounded-lg border font-medium text-[11px] flex items-center justify-center gap-1.5 hover:border-blue-500 transition"
+                      style={{
+                        backgroundColor: 'var(--dp-surface)',
+                        borderColor: 'var(--dp-border-strong)',
+                        color: 'var(--dp-text)',
+                      }}
+                    >
+                      <FolderOpen
+                        className="w-3.5 h-3.5"
+                        style={{ color: 'var(--dp-accent)' }}
+                      />
+                      <span className="truncate">
+                        一键导出到同目录（{suggestPdfFileName(doc.name)}）
+                      </span>
+                    </button>
+                  )}
+
+                  <div className="flex items-center justify-between pt-0.5 text-[10.5px]">
+                    <span style={{ color: 'var(--dp-text-muted)' }}>
+                      完整保留公式、图表、代码与图片
+                    </span>
+                    <button
+                      type="button"
+                      data-md-system-print="true"
+                      onClick={() => {
+                        setPdfPopoverOpen(false);
+                        if (viewMode === 'source') {
+                          updateViewMode('preview');
+                          window.setTimeout(() => window.print(), 180);
+                        } else {
+                          window.print();
+                        }
+                      }}
+                      className="inline-flex items-center gap-1 hover:underline shrink-0"
+                      style={{ color: 'var(--dp-accent)' }}
+                    >
+                      <Printer className="w-3 h-3" />
+                      <span>系统打印…</span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
 
           {!isScratchpad && (
             <button
@@ -2989,6 +3483,54 @@ export const MarkdownPane: React.FC<MarkdownPaneProps> = ({
               className="px-2 py-0.5 rounded border border-amber-500/40 hover:bg-amber-500/10"
             >
               保留当前编辑
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Exported PDF Success Quick-Action Banner */}
+      {exportedPdfBanner && (
+        <div
+          data-md-exported-pdf-banner="true"
+          className="px-3 py-1.5 border-b bg-emerald-500/12 border-emerald-500/30 text-emerald-800 dark:text-emerald-200 text-xs flex items-center justify-between gap-2 shrink-0 dp-no-print"
+        >
+          <span className="flex items-center gap-1.5 min-w-0 truncate">
+            <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+            <span className="truncate">
+              已成功导出 PDF：
+              <strong className="font-semibold">
+                {exportedPdfBanner.fileName}
+              </strong>
+              <span className="opacity-80 ml-1">
+                （{formatFileSize(exportedPdfBanner.sizeBytes)} ·{' '}
+                {exportedPdfBanner.engineName}）
+              </span>
+            </span>
+          </span>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              data-md-exported-pdf-open="true"
+              onClick={() => onOpenLocalPath(exportedPdfBanner.pdfPath)}
+              className="px-2 py-0.5 rounded bg-emerald-600 text-white font-semibold hover:bg-emerald-700 transition"
+            >
+              在工作台查看 PDF
+            </button>
+            <button
+              type="button"
+              data-md-exported-pdf-reveal="true"
+              onClick={() => void revealInExplorer(exportedPdfBanner.pdfPath)}
+              className="px-2 py-0.5 rounded border border-emerald-600/40 hover:bg-emerald-500/10 transition"
+            >
+              打开文件夹
+            </button>
+            <button
+              type="button"
+              onClick={() => setExportedPdfBanner(null)}
+              className="p-0.5 rounded hover:bg-emerald-500/15"
+              aria-label="关闭导出成功提示"
+            >
+              <X className="w-3.5 h-3.5" />
             </button>
           </div>
         </div>
