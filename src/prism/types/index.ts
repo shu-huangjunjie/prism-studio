@@ -372,10 +372,38 @@ export interface GlobalHotkeyStatus {
   error?: string | null;
 }
 
+export interface TerminalProfile {
+  id: string;
+  name: string;
+  shellKind: 'powershell' | 'pwsh' | 'cmd' | 'bash' | 'wsl' | 'python' | string;
+  executable: string;
+  args: string[];
+  description: string;
+  isDefault: boolean;
+  envPrependPaths: string[];
+  virtualEnv?: string | null;
+}
+
+export interface TerminalSessionInfo {
+  sessionId: string;
+  profileId: string;
+  profileName: string;
+  shellKind: string;
+  cwd: string;
+  pid: number;
+  cols: number;
+  rows: number;
+}
+
 export interface TerminalOutputEvent {
   sessionId: string;
-  stream: 'stdout' | 'stderr' | 'system' | string;
+  stream: 'pty' | 'stdout' | 'stderr' | 'system' | string;
   text: string;
+}
+
+export interface TerminalExitEvent {
+  sessionId: string;
+  exitCode?: number | null;
 }
 
 export interface GitFileEntry {

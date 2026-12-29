@@ -29,6 +29,7 @@ import { AgentDockPanel } from '@/components/AgentDockPanel';
 import type { CodeJumpTarget } from '@/components/CodeEditorPane';
 import {
   ConsoleDrawer,
+  type TerminalLaunchRequest,
   type WorkingDirOption,
 } from '@/components/ConsoleDrawer';
 import { FileInfoPane } from '@/components/FileInfoPane';
@@ -293,10 +294,31 @@ export const PrismWorkbench: React.FC<PrismWorkbenchProps> = ({
 
   // Code Runner & Console Drawer state
   const [consoleOpen, setConsoleOpen] = useState(false);
+  const [terminalLaunchReq, setTerminalLaunchReq] =
+    useState<TerminalLaunchRequest | null>(null);
+  const termLaunchSeqRef = useRef<number>(0);
   const [activeRunId, setActiveRunId] = useState<string | null>(null);
   const [runLabel, setRunLabel] = useState<string>('');
   const [consoleChunks, setConsoleChunks] = useState<ConsoleChunk[]>([]);
   const [lastRunDone, setLastRunDone] = useState<RunDoneEvent | null>(null);
+
+  const openNewTerminal = useCallback(
+    (opts?: {
+      cwd?: string | null;
+      profileId?: string | null;
+      split?: boolean;
+    }) => {
+      termLaunchSeqRef.current += 1;
+      setConsoleOpen(true);
+      setTerminalLaunchReq({
+        seq: termLaunchSeqRef.current,
+        cwd: opts?.cwd ?? null,
+        profileId: opts?.profileId ?? null,
+        split: Boolean(opts?.split),
+      });
+    },
+    []
+  );
 
   const mainSplitRef = useRef<HTMLElement>(null);
   const saveTimerRef = useRef<number | null>(null);
@@ -2015,7 +2037,7 @@ export const PrismWorkbench: React.FC<PrismWorkbenchProps> = ({
       );
     }
     parts.push('棱镜工坊 PrismStudio');
-    const nextTitle = parts.join(' — ');
+    const nextTitle = `${import.meta.env.DEV ? '[DEV 热重载] ' : ''}${parts.join(' — ')}`;
     document.title = nextTitle;
     if (isTauriRuntime()) {
       void getCurrentWindow()
@@ -2283,6 +2305,23 @@ export const PrismWorkbench: React.FC<PrismWorkbenchProps> = ({
               : { ...ws, leftActiveId: nextId }
           );
         }
+      } else if (
+        mod &&
+        e.shiftKey &&
+        !e.altKey &&
+        (e.code === 'Backquote' || e.key === '~' || e.key === '`')
+      ) {
+        e.preventDefault();
+        openNewTerminal({ split: false });
+      } else if (
+        mod &&
+        e.shiftKey &&
+        !e.altKey &&
+        (e.code === 'Digit5' || e.key === '%' || e.key === '5') &&
+        consoleOpen
+      ) {
+        e.preventDefault();
+        openNewTerminal({ split: true });
       } else if (matchesShortcut(e, keybindings['toggle-console'])) {
         e.preventDefault();
         setConsoleOpen((v) => !v);
@@ -2318,12 +2357,14 @@ export const PrismWorkbench: React.FC<PrismWorkbenchProps> = ({
     adjustFontSize,
     adjustMarkdownZoom,
     closeTab,
+    consoleOpen,
     handleNewScratchpad,
     handlePickFile,
     handlePickFolderInNewWorkspace,
     handlePickParallelFolder,
     isMarkdownPreviewActive,
     keybindings,
+    openNewTerminal,
     resetFontSize,
     updateActiveWorkspace,
   ]);
@@ -2592,12 +2633,26 @@ export const PrismWorkbench: React.FC<PrismWorkbenchProps> = ({
       },
       {
         id: 'toggle-console',
-        category: '运行',
+        category: '终端',
         label: consoleOpen
-          ? '收起底部运行与命令控制台'
-          : '展开底部运行与命令控制台',
+          ? '隐藏底部集成终端与输出面板'
+          : '显示底部集成终端与输出面板',
         shortcut: sc('toggle-console'),
         action: () => setConsoleOpen((v) => !v),
+      },
+      {
+        id: 'new-terminal',
+        category: '终端',
+        label: '新建集成终端（PowerShell / CMD / Git Bash / WSL）',
+        shortcut: 'Ctrl+Shift+`',
+        action: () => openNewTerminal({ split: false }),
+      },
+      {
+        id: 'split-terminal',
+        category: '终端',
+        label: '左右拆分当前集成终端',
+        shortcut: 'Ctrl+Shift+5',
+        action: () => openNewTerminal({ split: true }),
       },
       {
         id: 'toggle-outline',
@@ -2697,6 +2752,7 @@ export const PrismWorkbench: React.FC<PrismWorkbenchProps> = ({
     handlePickParallelFolder,
     handlePickPrimaryFolder,
     keybindings,
+    openNewTerminal,
     persistPrefs,
     resetFontSize,
     tocOpen,
@@ -3351,6 +3407,9 @@ export const PrismWorkbench: React.FC<PrismWorkbenchProps> = ({
             }
             onRemoveRootFolder={removeRootFromActiveWorkspace}
             onOpenRecentFile={(fp) => void openArbitraryLocalPath(fp, false)}
+            onOpenTerminalInFolder={(folderPath) =>
+              openNewTerminal({ cwd: folderPath, split: false })
+            }
             bookmarks={prefs.bookmarks}
             onToggleBookmark={(folderPath) =>
               persistPrefs((prev) => ({
@@ -3525,6 +3584,8 @@ export const PrismWorkbench: React.FC<PrismWorkbenchProps> = ({
             preferredPython={prefs.preferredPython ?? null}
             onChangePreferredPython={handleChangePreferredPython}
             fontSize={prefs.fontSize}
+            theme={prefs.theme}
+            launchRequest={terminalLaunchReq}
           />
         </div>
 

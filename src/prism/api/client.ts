@@ -37,6 +37,10 @@ import type {
   RunCodeRequest,
   RuntimeProfile,
   SaveResult,
+  TerminalExitEvent,
+  TerminalOutputEvent,
+  TerminalProfile,
+  TerminalSessionInfo,
   UserPreferences,
   WorkspaceSearchHit,
 } from '@/types';
@@ -582,19 +586,122 @@ export async function setCloseToTray(enabled: boolean): Promise<boolean> {
   return invoke<boolean>('set_close_to_tray', { enabled });
 }
 
-export async function startInteractiveTerminal(cwd?: string | null): Promise<string> {
-  if (!isTauriRuntime()) return 'mock-term-session';
-  return invoke<string>('start_interactive_terminal', { cwd: cwd ?? null });
+export async function listTerminalProfiles(
+  workspaceDir?: string | null
+): Promise<TerminalProfile[]> {
+  if (!isTauriRuntime()) {
+    return [
+      {
+        id: 'powershell',
+        name: 'PowerShell',
+        shellKind: 'powershell',
+        executable: 'powershell.exe',
+        args: ['-NoLogo'],
+        description: 'Windows PowerShell（演示模式）',
+        isDefault: true,
+        envPrependPaths: [],
+        virtualEnv: null,
+      },
+      {
+        id: 'cmd',
+        name: 'Command Prompt',
+        shellKind: 'cmd',
+        executable: 'cmd.exe',
+        args: ['/K', 'chcp 65001 >nul'],
+        description: 'Windows 命令提示符 (CMD)',
+        isDefault: false,
+        envPrependPaths: [],
+        virtualEnv: null,
+      },
+      {
+        id: 'git-bash',
+        name: 'Git Bash',
+        shellKind: 'bash',
+        executable: 'bash.exe',
+        args: ['--login', '-i'],
+        description: 'Git for Windows Bash',
+        isDefault: false,
+        envPrependPaths: [],
+        virtualEnv: null,
+      },
+    ];
+  }
+  return invoke<TerminalProfile[]>('list_terminal_profiles', {
+    workspaceDir: workspaceDir ?? null,
+  });
 }
 
-export async function writeTerminalInput(sessionId: string, input: string): Promise<void> {
+export async function startInteractiveTerminal(params?: {
+  cwd?: string | null;
+  profileId?: string | null;
+  cols?: number;
+  rows?: number;
+}): Promise<TerminalSessionInfo> {
+  if (!isTauriRuntime()) {
+    const pid = Math.floor(10000 + Math.random() * 50000);
+    const id = params?.profileId || 'powershell';
+    return {
+      sessionId: `mock-term-${Date.now()}-${pid}`,
+      profileId: id,
+      profileName:
+        id === 'cmd' ? 'Command Prompt' : id === 'git-bash' ? 'Git Bash' : 'PowerShell',
+      shellKind: id === 'cmd' ? 'cmd' : id === 'git-bash' ? 'bash' : 'powershell',
+      cwd: params?.cwd || 'D:\\workspace',
+      pid,
+      cols: params?.cols ?? 100,
+      rows: params?.rows ?? 24,
+    };
+  }
+  return invoke<TerminalSessionInfo>('start_interactive_terminal', {
+    cwd: params?.cwd ?? null,
+    profileId: params?.profileId ?? null,
+    cols: params?.cols ?? 100,
+    rows: params?.rows ?? 24,
+  });
+}
+
+export async function writeTerminalInput(
+  sessionId: string,
+  input: string
+): Promise<void> {
   if (!isTauriRuntime()) return;
   return invoke<void>('write_terminal_input', { sessionId, input });
+}
+
+export async function resizeTerminal(
+  sessionId: string,
+  cols: number,
+  rows: number
+): Promise<void> {
+  if (!isTauriRuntime()) return;
+  return invoke<void>('resize_terminal', {
+    sessionId,
+    cols: Math.max(20, Math.min(400, Math.round(cols))),
+    rows: Math.max(5, Math.min(200, Math.round(rows))),
+  });
 }
 
 export async function stopInteractiveTerminal(sessionId: string): Promise<void> {
   if (!isTauriRuntime()) return;
   return invoke<void>('stop_interactive_terminal', { sessionId });
+}
+
+export async function subscribeTerminalOutput(
+  handler: (event: TerminalOutputEvent) => void
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<TerminalOutputEvent>('prism-terminal-output', (e) => {
+    handler(e.payload);
+  });
+}
+
+export async function subscribeTerminalExit(
+  handler: (event: TerminalExitEvent) => void
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<TerminalExitEvent>('prism-terminal-exit', (e) => {
+    handler(e.payload);
+  });
 }
 
 export async function getWorkspaceGitStatus(rootPath: string): Promise<GitWorkspaceStatus> {

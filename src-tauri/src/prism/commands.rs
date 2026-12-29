@@ -1372,13 +1372,28 @@ pub async fn set_close_to_tray(enabled: bool, state: State<'_, AppState>) -> Res
 }
 
 #[tauri::command]
+pub async fn list_terminal_profiles(
+    workspace_dir: Option<String>,
+) -> Result<Vec<super::terminal::TerminalProfile>, String> {
+    run_blocking(move || {
+        Ok(super::terminal::discover_terminal_profiles(
+            workspace_dir.as_deref(),
+        ))
+    })
+    .await
+}
+
+#[tauri::command]
 pub async fn start_interactive_terminal(
     cwd: Option<String>,
+    profile_id: Option<String>,
+    cols: Option<u16>,
+    rows: Option<u16>,
     app: tauri::AppHandle,
     state: State<'_, AppState>,
-) -> Result<String, String> {
+) -> Result<super::terminal::TerminalSessionInfo, String> {
     let term = state.prism.terminal.clone();
-    run_blocking(move || term.start_session(app, cwd)).await
+    run_blocking(move || term.start_session(app, cwd, profile_id, cols, rows)).await
 }
 
 #[tauri::command]
@@ -1389,6 +1404,17 @@ pub async fn write_terminal_input(
 ) -> Result<(), String> {
     let term = state.prism.terminal.clone();
     run_blocking(move || term.write_input(&session_id, &input)).await
+}
+
+#[tauri::command]
+pub async fn resize_terminal(
+    session_id: String,
+    cols: u16,
+    rows: u16,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let term = state.prism.terminal.clone();
+    run_blocking(move || term.resize(&session_id, cols, rows)).await
 }
 
 #[tauri::command]

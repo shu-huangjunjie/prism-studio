@@ -21,6 +21,7 @@ import {
   Search,
   Sparkles,
   Star,
+  Terminal,
   TextSearch,
   Trash2,
   Unplug,
@@ -85,6 +86,7 @@ interface SidebarProps {
   onOpenNewWorkspaceDialog: () => void;
   onRemoveRootFolder: (rootPath: string) => void;
   onOpenRecentFile: (filePath: string) => void;
+  onOpenTerminalInFolder?: (folderPath: string) => void;
   bookmarks: string[];
   onToggleBookmark: (folderPath: string) => void;
   recentWorkspaces: string[];
@@ -283,6 +285,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onOpenNewWorkspaceDialog,
   onRemoveRootFolder,
   onOpenRecentFile,
+  onOpenTerminalInFolder,
   bookmarks,
   onToggleBookmark,
   recentWorkspaces,
@@ -2719,6 +2722,28 @@ export const Sidebar: React.FC<SidebarProps> = ({
                   </span>
                   <kbd className="text-[10px] font-mono opacity-55 shrink-0">Shift+Alt+R</kbd>
                 </button>
+
+                {onOpenTerminalInFolder && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const targetDir =
+                        ctxMenu.node.kind === 'folder' || ctxMenu.isMountedRoot || ctxMenu.isRootBlank
+                          ? ctxMenu.node.path
+                          : ctxMenu.node.path.replace(/[\\/][^\\/]+$/, '');
+                      setCtxMenu(null);
+                      onOpenTerminalInFolder(targetDir);
+                    }}
+                    className="w-full px-3 py-1.5 text-left flex items-center gap-2 hover:bg-black/5 dark:hover:bg-white/10"
+                  >
+                    <Terminal className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                    <span>
+                      {ctxMenu.node.kind === 'folder' || ctxMenu.isMountedRoot || ctxMenu.isRootBlank
+                        ? '在集成终端中打开'
+                        : '在所在目录打开集成终端'}
+                    </span>
+                  </button>
+                )}
 
                 {ctxMenu.node.kind === 'folder' && (
                   <button
