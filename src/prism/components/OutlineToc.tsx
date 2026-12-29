@@ -66,6 +66,7 @@ export const OutlineToc: React.FC<OutlineTocProps> = ({
   };
 
   const isCode = docKind === 'code';
+  const isNotebook = docKind === 'notebook';
 
   return (
     <aside
@@ -90,7 +91,13 @@ export const OutlineToc: React.FC<OutlineTocProps> = ({
           style={{ borderColor: 'var(--dp-border)' }}
         >
           <div className="text-xs font-bold flex items-center justify-between">
-            <span>{isCode ? '🧭 代码符号大纲' : '📑 章节大纲目录'}</span>
+            <span>
+              {isCode
+                ? '🧭 代码符号大纲'
+                : isNotebook
+                  ? '📓 Notebook 大纲'
+                  : '📑 章节大纲目录'}
+            </span>
             <div className="flex items-center gap-1.5">
               <span className="text-[11px] opacity-60">{headings.length} 项</span>
               {onClose && (

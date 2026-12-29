@@ -19,6 +19,7 @@ import { FileBadge } from './FileBadge';
 import { PrismStudioLogo } from './PrismStudioLogo';
 
 export type ScratchpadLanguage =
+  | 'notebook'
   | 'python'
   | 'typescript'
   | 'javascript'
@@ -55,6 +56,13 @@ const QUICK_LANGUAGES: Array<{
   label: string;
   badgeClass: string;
 }> = [
+  {
+    lang: 'notebook',
+    badge: 'NB',
+    label: 'Jupyter Notebook',
+    badgeClass:
+      'bg-orange-500/15 text-orange-700 dark:text-orange-300 border-orange-500/35',
+  },
   {
     lang: 'python',
     badge: 'PY',
@@ -221,6 +229,7 @@ function inferDocKindFromPath(filePath: string): Exclude<DocKind, 'folder'> {
   const dotIdx = base.lastIndexOf('.');
   const ext = dotIdx > 0 ? base.slice(dotIdx + 1).toLowerCase() : '';
   if (ext === 'pdf') return 'pdf';
+  if (ext === 'ipynb') return 'notebook';
   if (ext === 'html' || ext === 'htm') return 'html';
   if (ext === 'md' || ext === 'markdown' || ext === 'mdx') return 'markdown';
   if (IMAGE_EXTS.has(ext)) return 'image';

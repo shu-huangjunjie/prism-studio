@@ -627,6 +627,35 @@ body,
   font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Microsoft YaHei', sans-serif;
 }
 
+/* Jupyter Notebook Pandas / Rich HTML Output Tables */
+.dp-nb-html-output {
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--dp-text);
+}
+.dp-nb-html-output table {
+  border-collapse: collapse;
+  border: 1px solid var(--dp-border);
+  margin: 4px 0;
+  font-size: 12px;
+}
+.dp-nb-html-output th,
+.dp-nb-html-output td {
+  border: 1px solid var(--dp-border);
+  padding: 5px 9px;
+  text-align: right;
+  white-space: nowrap;
+}
+.dp-nb-html-output th {
+  background: var(--dp-sidebar);
+  color: var(--dp-prose-heading);
+  font-weight: 700;
+  text-align: left;
+}
+.dp-nb-html-output tbody tr:nth-child(even) td {
+  background: var(--dp-table-stripe);
+}
+
 /* Non-destructive Markdown In-Page Search Highlights */
 ::highlight(dp-md-find) {
   background-color: rgba(250, 204, 21, 0.42);

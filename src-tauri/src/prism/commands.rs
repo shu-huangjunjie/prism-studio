@@ -142,6 +142,7 @@ fn classify_file(path: &Path) -> (&'static str, String) {
     }
 
     match ext.as_str() {
+        "ipynb" => return ("notebook", "notebook".to_string()),
         "md" | "markdown" | "mdx" => return ("markdown", "markdown".to_string()),
         "pdf" => return ("pdf", "pdf".to_string()),
         "html" | "htm" => return ("html", "html".to_string()),
@@ -320,6 +321,74 @@ pub async fn start_code_run(
 pub async fn stop_code_run(run_id: String, state: State<'_, AppState>) -> Result<bool, String> {
     let runner = state.prism.runner.clone();
     run_blocking(move || runner.stop_run(&run_id)).await
+}
+
+#[tauri::command]
+pub async fn notebook_start_kernel(
+    window: WebviewWindow,
+    session_id: String,
+    python_executable: Option<String>,
+    working_dir: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<super::notebook::NotebookKernelInfo, String> {
+    let nb = state.prism.notebook.clone();
+    let py = python_executable.unwrap_or_default();
+    run_blocking(move || nb.start_kernel_with_window(window, session_id, py, working_dir)).await
+}
+
+#[tauri::command]
+pub async fn notebook_execute_cell(
+    session_id: String,
+    cell_id: String,
+    code: String,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    let nb = state.prism.notebook.clone();
+    run_blocking(move || nb.execute_cell(&session_id, &cell_id, &code)).await
+}
+
+#[tauri::command]
+pub async fn notebook_interrupt_kernel(
+    session_id: String,
+    state: State<'_, AppState>,
+) -> Result<bool, String> {
+    let nb = state.prism.notebook.clone();
+    run_blocking(move || nb.interrupt_kernel(&session_id)).await
+}
+
+#[tauri::command]
+pub async fn notebook_restart_kernel(
+    window: WebviewWindow,
+    session_id: String,
+    python_executable: Option<String>,
+    working_dir: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<super::notebook::NotebookKernelInfo, String> {
+    let nb = state.prism.notebook.clone();
+    let py = python_executable.unwrap_or_default();
+    run_blocking(move || {
+        let _ = nb.stop_kernel(&session_id);
+        nb.start_kernel_with_window(window, session_id, py, working_dir)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn notebook_stop_kernel(
+    session_id: String,
+    state: State<'_, AppState>,
+) -> Result<bool, String> {
+    let nb = state.prism.notebook.clone();
+    run_blocking(move || nb.stop_kernel(&session_id)).await
+}
+
+#[tauri::command]
+pub async fn notebook_inspect_variables(
+    session_id: String,
+    state: State<'_, AppState>,
+) -> Result<Vec<super::notebook::NotebookVariable>, String> {
+    let nb = state.prism.notebook.clone();
+    run_blocking(move || nb.inspect_variables(&session_id)).await
 }
 
 #[tauri::command]
@@ -2000,8 +2069,12 @@ pub async fn create_workspace_item(
                 modified_ms: 0,
             })
         } else {
-            // Create a clean 0-byte empty file; the editor displays a non-intrusive gray placeholder
-            std::fs::write(&target, b"").map_err(|e| format!("创建文件失败：{e}"))?;
+            let initial_bytes: Vec<u8> = if valid_name.to_ascii_lowercase().ends_with(".ipynb") {
+                super::notebook::empty_notebook_json().into_bytes()
+            } else {
+                Vec::new()
+            };
+            std::fs::write(&target, &initial_bytes).map_err(|e| format!("创建文件失败：{e}"))?;
             inspect_file_internal(&target.to_string_lossy(), &server)
         }
     })
@@ -2128,7 +2201,7 @@ fn search_dir_recursive(
             search_dir_recursive(&path, depth + 1, q_cmp, case_sensitive, file_budget, hits);
         } else if ft.is_file() {
             let (kind, lang) = classify_file(&path);
-            if !matches!(kind, "markdown" | "html" | "code") {
+            if !matches!(kind, "markdown" | "html" | "code" | "notebook") {
                 continue;
             }
             let Ok(meta) = entry.metadata() else {

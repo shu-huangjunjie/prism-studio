@@ -3,6 +3,7 @@ export type ContentWidth = 'narrow' | 'comfortable' | 'wide';
 export type DocKind =
   | 'folder'
   | 'markdown'
+  | 'notebook'
   | 'pdf'
   | 'html'
   | 'code'
@@ -569,4 +570,83 @@ export interface ExportMarkdownPdfResult {
   sizeBytes: number;
   engineName: string;
   elapsedMs: number;
+}
+
+export type NotebookCellType = 'code' | 'markdown' | 'raw';
+
+export interface NotebookStreamOutput {
+  output_type: 'stream';
+  name: 'stdout' | 'stderr';
+  text: string | string[];
+}
+
+export interface NotebookRichOutput {
+  output_type: 'execute_result' | 'display_data';
+  execution_count?: number | null;
+  data: Record<string, unknown>;
+  metadata?: Record<string, unknown>;
+}
+
+export interface NotebookErrorOutput {
+  output_type: 'error';
+  ename: string;
+  evalue: string;
+  traceback: string[];
+}
+
+export type NotebookOutput =
+  | NotebookStreamOutput
+  | NotebookRichOutput
+  | NotebookErrorOutput;
+
+export interface NotebookCell {
+  id: string;
+  cell_type: NotebookCellType;
+  source: string;
+  execution_count: number | null;
+  outputs: NotebookOutput[];
+  metadata: Record<string, unknown>;
+  /** Transient UI-only duration of the last run in ms (not persisted to .ipynb) */
+  lastDurationMs?: number | null;
+}
+
+export interface NotebookDocument {
+  nbformat: number;
+  nbformat_minor: number;
+  metadata: Record<string, unknown>;
+  cells: NotebookCell[];
+}
+
+export interface NotebookKernelInfo {
+  sessionId: string;
+  pythonExecutable: string;
+  pythonVersion: string;
+  workingDir: string;
+  pid: number;
+  status: 'idle' | 'busy' | 'stopped';
+}
+
+export interface NotebookVariable {
+  name: string;
+  typeName: string;
+  shape: string;
+  preview: string;
+}
+
+export interface NotebookKernelEvent {
+  sessionId: string;
+  eventType:
+    | 'started'
+    | 'output'
+    | 'clear_output'
+    | 'done'
+    | 'kernel_status'
+    | 'kernel_exited';
+  execId?: string | null;
+  cellId?: string | null;
+  executionCount?: number | null;
+  status?: string | null;
+  durationMs?: number | null;
+  output?: NotebookOutput | null;
+  message?: string | null;
 }

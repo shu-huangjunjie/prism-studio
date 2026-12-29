@@ -44,6 +44,7 @@ interface StatusBarProps {
 
 const KIND_LABELS: Record<string, string> = {
   markdown: 'Markdown 编辑与预览',
+  notebook: 'Jupyter Notebook (.ipynb)',
   pdf: 'PDF 文稿阅读',
   html: 'HTML 交互网页',
   code: '轻量代码编辑',

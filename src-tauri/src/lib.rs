@@ -28,6 +28,7 @@ use prism::agent_bridge::AgentSessionManager;
 use prism::asset_server::AssetServer;
 use prism::bridge::{PrismBridgeAction, PrismBridgeQueue};
 use prism::global_hotkey::GlobalHotkeyManager;
+use prism::notebook::NotebookKernelManager;
 use prism::paths::AppPaths as PrismAppPaths;
 use prism::runner::RunnerManager;
 use prism::terminal::InteractiveTerminalManager;
@@ -37,6 +38,7 @@ pub struct PrismState {
     pub paths: PrismAppPaths,
     pub asset_server: AssetServer,
     pub runner: RunnerManager,
+    pub notebook: Arc<NotebookKernelManager>,
     pub terminal: Arc<InteractiveTerminalManager>,
     pub watcher: WorkspaceWatcherManager,
     pub bridge_queue: Arc<PrismBridgeQueue>,
@@ -110,6 +112,7 @@ fn initialize(initial_prism_actions: Vec<PrismBridgeAction>) -> Result<AppState,
     let close_to_tray = Arc::new(AtomicBool::new(boot_prefs.close_to_tray));
     let global_hotkey = Arc::new(GlobalHotkeyManager::default());
     let terminal = Arc::new(InteractiveTerminalManager::default());
+    let notebook = Arc::new(NotebookKernelManager::default());
 
     // Authorize local AI client media/artifact directories so screenshots & figures
     // referenced in Antigravity / Codex / Claude conversations render cleanly in-app.
@@ -131,6 +134,7 @@ fn initialize(initial_prism_actions: Vec<PrismBridgeAction>) -> Result<AppState,
             paths: prism_paths,
             asset_server,
             runner,
+            notebook,
             terminal,
             watcher,
             bridge_queue: prism_bridge_queue,
@@ -305,6 +309,7 @@ fn setup_system_tray(app: &mut tauri::App) {
             }
             "tray-quit" => {
                 app_handle.state::<AppState>().prism.terminal.stop_all();
+                app_handle.state::<AppState>().prism.notebook.shutdown_all();
                 app_handle.state::<AppState>().prism.agent_manager.shutdown_all();
                 app_handle.exit(0);
             }
@@ -639,6 +644,7 @@ pub fn run() {
                         let _ = window.hide();
                     } else {
                         window.state::<AppState>().prism.terminal.stop_all();
+                        window.state::<AppState>().prism.notebook.shutdown_all();
                         window.state::<AppState>().prism.agent_manager.shutdown_all();
                     }
                 }
@@ -650,6 +656,12 @@ pub fn run() {
             prism::commands::list_runtimes,
             prism::commands::start_code_run,
             prism::commands::stop_code_run,
+            prism::commands::notebook_start_kernel,
+            prism::commands::notebook_execute_cell,
+            prism::commands::notebook_interrupt_kernel,
+            prism::commands::notebook_restart_kernel,
+            prism::commands::notebook_stop_kernel,
+            prism::commands::notebook_inspect_variables,
             prism::commands::format_code_document,
             prism::commands::pick_workspace_folder,
             prism::commands::pick_document_file,

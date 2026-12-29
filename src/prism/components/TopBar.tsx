@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  BookOpen,
   Bot,
   ChevronDown,
   Code2,
@@ -45,6 +46,7 @@ interface TopBarProps {
   onAppendRecentFolder: (folderPath: string) => void;
   onPickFile: () => void;
   onNewScratchpad: () => void;
+  onNewNotebook?: () => void;
   onOpenQuickSearch: () => void;
   quickOpenShortcut?: string;
   activeDocKind: Exclude<DocKind, 'folder'> | null;
@@ -95,6 +97,7 @@ export const TopBar: React.FC<TopBarProps> = ({
   onAppendRecentFolder,
   onPickFile,
   onNewScratchpad,
+  onNewNotebook,
   onOpenQuickSearch,
   quickOpenShortcut = 'Ctrl+P',
   activeDocKind,
@@ -196,7 +199,10 @@ export const TopBar: React.FC<TopBarProps> = ({
     wide: '全宽铺满',
   };
 
-  const supportsOutline = activeDocKind === 'markdown' || activeDocKind === 'code';
+  const supportsOutline =
+    activeDocKind === 'markdown' ||
+    activeDocKind === 'code' ||
+    activeDocKind === 'notebook';
 
   const unmountedRecents = recentWorkspaces
     .filter((rw) => !currentRootPaths.some((cp) => pathsEqual(cp, rw)))
@@ -377,17 +383,17 @@ export const TopBar: React.FC<TopBarProps> = ({
                 style={{ borderColor: 'var(--dp-border)' }}
               />
 
-              <div className="grid grid-cols-2 gap-1 px-1 py-0.5">
+              <div className="grid grid-cols-3 gap-1 px-1 py-0.5">
                 <button
                   type="button"
                   onClick={() => {
                     setFolderMenuOpen(false);
                     onPickFile();
                   }}
-                  className="flex items-center justify-center gap-1.5 px-2 py-1.5 rounded-lg border text-[11px] font-medium hover:bg-black/5 dark:hover:bg-white/5 transition"
+                  className="flex items-center justify-center gap-1 px-1.5 py-1.5 rounded-lg border text-[11px] font-medium hover:bg-black/5 dark:hover:bg-white/5 transition"
                   style={{ borderColor: 'var(--dp-border)' }}
                 >
-                  <FilePlus2 className="w-3.5 h-3.5" />
+                  <FilePlus2 className="w-3.5 h-3.5 shrink-0" />
                   <span>打开文件</span>
                 </button>
                 <button
@@ -396,11 +402,24 @@ export const TopBar: React.FC<TopBarProps> = ({
                     setFolderMenuOpen(false);
                     onNewScratchpad();
                   }}
-                  className="flex items-center justify-center gap-1.5 px-2 py-1.5 rounded-lg border text-[11px] font-medium text-emerald-700 dark:text-emerald-300 border-emerald-500/35 bg-emerald-500/10 hover:bg-emerald-500/15 transition"
+                  className="flex items-center justify-center gap-1 px-1.5 py-1.5 rounded-lg border text-[11px] font-medium text-emerald-700 dark:text-emerald-300 border-emerald-500/35 bg-emerald-500/10 hover:bg-emerald-500/15 transition"
                 >
-                  <Code2 className="w-3.5 h-3.5" />
-                  <span>新建代码页</span>
+                  <Code2 className="w-3.5 h-3.5 shrink-0" />
+                  <span>代码页</span>
                 </button>
+                {onNewNotebook && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setFolderMenuOpen(false);
+                      onNewNotebook();
+                    }}
+                    className="flex items-center justify-center gap-1 px-1.5 py-1.5 rounded-lg border text-[11px] font-medium text-orange-700 dark:text-orange-300 border-orange-500/35 bg-orange-500/10 hover:bg-orange-500/15 transition"
+                  >
+                    <BookOpen className="w-3.5 h-3.5 shrink-0" />
+                    <span>Notebook</span>
+                  </button>
+                )}
               </div>
 
               {unmountedRecents.length > 0 && (
@@ -495,6 +514,20 @@ export const TopBar: React.FC<TopBarProps> = ({
         >
           <Code2 className="w-3.5 h-3.5" />
         </button>
+
+        {onNewNotebook && (
+          <button
+            type="button"
+            data-topbar-new-notebook="true"
+            onClick={onNewNotebook}
+            title="新建交互式 Jupyter Notebook (.ipynb) — 支持分段运行 Python、Matplotlib 绘图与 Pandas 表格"
+            aria-label="新建 Jupyter Notebook"
+            className="flex items-center gap-1 px-1.5 py-1 rounded-lg border transition hover:opacity-90 shrink-0 text-[11px] font-semibold text-orange-700 dark:text-orange-300 border-orange-500/40 bg-orange-500/10"
+          >
+            <BookOpen className="w-3.5 h-3.5" />
+            <span className="hidden 2xl:inline">Notebook</span>
+          </button>
+        )}
 
         <div
           aria-hidden="true"

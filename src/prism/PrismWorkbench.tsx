@@ -100,6 +100,9 @@ import {
 const LazyCodeEditorPane = React.lazy(
   () => import('@/components/CodeEditorPane')
 );
+const LazyNotebookPane = React.lazy(
+  () => import('@/components/NotebookPane')
+);
 const LazyPdfPane = React.lazy(() => import('@/components/PdfPane'));
 const LazyOfficePane = React.lazy(() => import('@/components/OfficePane'));
 const LazyVideoPane = React.lazy(() => import('@/components/VideoPane'));
@@ -798,15 +801,16 @@ export const PrismWorkbench: React.FC<PrismWorkbenchProps> = ({
         typeof langOrEvent === 'string' ? langOrEvent : 'python';
       const metaMap: Record<
         ScratchpadLanguage,
-        { prefix: string; ext: string }
+        { prefix: string; ext: string; kind: OpenTab['kind'] }
       > = {
-        python: { prefix: '临时实验', ext: 'py' },
-        typescript: { prefix: '临时脚本', ext: 'ts' },
-        javascript: { prefix: '临时脚本', ext: 'js' },
-        powershell: { prefix: '临时终端', ext: 'ps1' },
-        rust: { prefix: '临时源码', ext: 'rs' },
-        json: { prefix: '临时配置', ext: 'json' },
-        markdown: { prefix: '临时笔记', ext: 'md' },
+        notebook: { prefix: 'Notebook实验', ext: 'ipynb', kind: 'notebook' },
+        python: { prefix: '临时实验', ext: 'py', kind: 'code' },
+        typescript: { prefix: '临时脚本', ext: 'ts', kind: 'code' },
+        javascript: { prefix: '临时脚本', ext: 'js', kind: 'code' },
+        powershell: { prefix: '临时终端', ext: 'ps1', kind: 'code' },
+        rust: { prefix: '临时源码', ext: 'rs', kind: 'code' },
+        json: { prefix: '临时配置', ext: 'json', kind: 'code' },
+        markdown: { prefix: '临时笔记', ext: 'md', kind: 'markdown' },
       };
       const meta = metaMap[lang] || metaMap.python;
       scratchSeqRef.current += 1;
@@ -823,7 +827,7 @@ export const PrismWorkbench: React.FC<PrismWorkbenchProps> = ({
           name: `${meta.prefix}_${seq}.${meta.ext}`,
           path: id,
           slashPath: id,
-          kind: 'code',
+          kind: meta.kind,
           language: lang,
           isScratchpad: true,
           initialContent: '',
@@ -980,7 +984,11 @@ export const PrismWorkbench: React.FC<PrismWorkbenchProps> = ({
   const handleSavedAs = useCallback(
     (tabId: string, saved: SaveResult, newLanguage: string) => {
       const nextKind: OpenTab['kind'] =
-        newLanguage === 'markdown' ? 'markdown' : 'code';
+        newLanguage === 'markdown'
+          ? 'markdown'
+          : newLanguage === 'notebook'
+            ? 'notebook'
+            : 'code';
       const upgrade = (list: OpenTab[]) =>
         list.map((t) =>
           t.id === tabId
@@ -2020,7 +2028,9 @@ export const PrismWorkbench: React.FC<PrismWorkbenchProps> = ({
   useEffect(() => {
     if (
       !activeFocusedTab ||
-      (activeFocusedTab.kind !== 'markdown' && activeFocusedTab.kind !== 'code')
+      (activeFocusedTab.kind !== 'markdown' &&
+        activeFocusedTab.kind !== 'code' &&
+        activeFocusedTab.kind !== 'notebook')
     ) {
       setHeadings([]);
     }
@@ -2439,7 +2449,10 @@ export const PrismWorkbench: React.FC<PrismWorkbenchProps> = ({
   const handleSelectOutlineItem = useCallback(
     (item: HeadingItem) => {
       if (!activeFocusedTab) return;
-      if (activeFocusedTab.kind === 'markdown') {
+      if (
+        activeFocusedTab.kind === 'markdown' ||
+        activeFocusedTab.kind === 'notebook'
+      ) {
         setScrollHeadingId(null);
         requestAnimationFrame(() => setScrollHeadingId(item.id));
       } else if (activeFocusedTab.kind === 'code' && item.line) {
@@ -2498,6 +2511,12 @@ export const PrismWorkbench: React.FC<PrismWorkbenchProps> = ({
         category: '多工作空间',
         label: '新建空白实验工作空间',
         action: createBlankWorkspace,
+      },
+      {
+        id: 'new-notebook',
+        category: '代码',
+        label: '新建交互式 Jupyter Notebook (.ipynb)',
+        action: () => handleNewScratchpad('notebook'),
       },
       {
         id: 'new-python',
@@ -2948,6 +2967,61 @@ export const PrismWorkbench: React.FC<PrismWorkbenchProps> = ({
                 }
               />
             </Suspense>
+          ) : tab.kind === 'notebook' ? (
+            <Suspense
+              fallback={
+                <div
+                  className="p-8 text-xs"
+                  style={{ color: 'var(--dp-text-muted)' }}
+                >
+                  正在加载 Jupyter Notebook 交互工作台...
+                </div>
+              }
+            >
+              <LazyNotebookPane
+                tabId={tab.id}
+                filePath={tab.path}
+                initialName={tab.name}
+                isScratchpad={tab.isScratchpad}
+                initialContent={tab.initialContent}
+                workspaceDir={tabWorkspaceDir}
+                assetBaseUrl={assetBaseUrl}
+                theme={prefs.theme}
+                fontSize={prefs.fontSize}
+                isActive={isPaneFocusedAndActive}
+                scrollTargetHeadingId={
+                  isPaneFocusedAndActive ? scrollHeadingId : null
+                }
+                onHeadingsChange={
+                  isWsActive && isPrimaryOutlineSource ? setHeadings : undefined
+                }
+                runtimes={runtimes}
+                preferredPython={prefs.preferredPython ?? null}
+                onChangePreferredPython={handleChangePreferredPython}
+                onDirtyChange={handleDirtyChange}
+                onSavedAs={handleSavedAs}
+                onOpenExportedContent={({ kind, language, name, content }) => {
+                  scratchSeqRef.current += 1;
+                  const seq = scratchSeqRef.current;
+                  const newId = `nb-export-${seq}`;
+                  openTabInPane(
+                    {
+                      id: newId,
+                      name,
+                      path: newId,
+                      slashPath: newId,
+                      kind,
+                      language,
+                      isScratchpad: true,
+                      initialContent: content,
+                      defaultSaveDir: tabWorkspaceDir ?? undefined,
+                    },
+                    paneSide,
+                    ws.id
+                  );
+                }}
+              />
+            </Suspense>
           ) : tab.kind === 'code' ? (
             <Suspense
               fallback={
@@ -3087,7 +3161,8 @@ export const PrismWorkbench: React.FC<PrismWorkbenchProps> = ({
     Boolean(
       activeFocusedTab &&
         (activeFocusedTab.kind === 'markdown' ||
-          activeFocusedTab.kind === 'code')
+          activeFocusedTab.kind === 'code' ||
+          activeFocusedTab.kind === 'notebook')
     );
 
   return (
@@ -3151,6 +3226,7 @@ export const PrismWorkbench: React.FC<PrismWorkbenchProps> = ({
         onAppendRecentFolder={(dir) => void appendParallelFolder(dir)}
         onPickFile={() => void handlePickFile()}
         onNewScratchpad={handleNewScratchpad}
+        onNewNotebook={() => handleNewScratchpad('notebook')}
         onOpenQuickSearch={() => setQuickOpen({ open: true, mode: 'files' })}
         quickOpenShortcut={
           keybindings['quick-open-files']

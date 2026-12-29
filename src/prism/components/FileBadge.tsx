@@ -127,6 +127,13 @@ export const FileBadge: React.FC<FileBadgeProps> = ({ kind, language, name }) =>
   if (kind === 'markdown') {
     return <FileText className="w-3.5 h-3.5 shrink-0 text-blue-600 dark:text-blue-400" />;
   }
+  if (kind === 'notebook') {
+    return (
+      <span className="shrink-0 px-1 py-0.2 rounded text-[9.5px] font-extrabold bg-orange-500/15 text-orange-700 dark:text-orange-300 border border-orange-500/35 leading-tight">
+        NB
+      </span>
+    );
+  }
 
   const dotIdx = name ? name.lastIndexOf('.') : -1;
   const ext = dotIdx > 0 && name ? name.slice(dotIdx + 1).toLowerCase() : '';

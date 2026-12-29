@@ -11,6 +11,7 @@ pub mod formatter;
 pub mod git_panel;
 pub mod global_hotkey;
 pub mod markdown_pdf;
+pub mod notebook;
 pub mod office;
 pub mod paths;
 pub mod portable_updater;

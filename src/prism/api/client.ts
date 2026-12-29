@@ -25,6 +25,9 @@ import type {
   InsertedMarkdownImage,
   MarkdownDocument,
   MarkdownImageCopyMode,
+  NotebookKernelEvent,
+  NotebookKernelInfo,
+  NotebookVariable,
   OfficeCacheStats,
   OfficeEnginesInfo,
   OfficePdfPreviewPayload,
@@ -93,6 +96,95 @@ export async function startCodeRun(request: RunCodeRequest): Promise<void> {
 export async function stopCodeRun(runId: string): Promise<boolean> {
   if (!isTauriRuntime()) return false;
   return invoke<boolean>('stop_code_run', { runId });
+}
+
+export async function notebookStartKernel(params: {
+  sessionId: string;
+  pythonExecutable?: string | null;
+  workingDir?: string | null;
+}): Promise<NotebookKernelInfo> {
+  if (!isTauriRuntime()) {
+    return {
+      sessionId: params.sessionId,
+      pythonExecutable: params.pythonExecutable || 'python',
+      pythonVersion: '3.12.0 (mock)',
+      workingDir: params.workingDir || '.',
+      pid: 99999,
+      status: 'idle',
+    };
+  }
+  return invoke<NotebookKernelInfo>('notebook_start_kernel', {
+    sessionId: params.sessionId,
+    pythonExecutable: params.pythonExecutable ?? null,
+    workingDir: params.workingDir ?? null,
+  });
+}
+
+export async function notebookExecuteCell(params: {
+  sessionId: string;
+  cellId: string;
+  code: string;
+}): Promise<string> {
+  if (!isTauriRuntime()) {
+    return `mock-exec-${Date.now()}`;
+  }
+  return invoke<string>('notebook_execute_cell', {
+    sessionId: params.sessionId,
+    cellId: params.cellId,
+    code: params.code,
+  });
+}
+
+export async function notebookInterruptKernel(
+  sessionId: string
+): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  return invoke<boolean>('notebook_interrupt_kernel', { sessionId });
+}
+
+export async function notebookRestartKernel(params: {
+  sessionId: string;
+  pythonExecutable?: string | null;
+  workingDir?: string | null;
+}): Promise<NotebookKernelInfo> {
+  if (!isTauriRuntime()) {
+    return {
+      sessionId: params.sessionId,
+      pythonExecutable: params.pythonExecutable || 'python',
+      pythonVersion: '3.12.0 (mock)',
+      workingDir: params.workingDir || '.',
+      pid: 99999,
+      status: 'idle',
+    };
+  }
+  return invoke<NotebookKernelInfo>('notebook_restart_kernel', {
+    sessionId: params.sessionId,
+    pythonExecutable: params.pythonExecutable ?? null,
+    workingDir: params.workingDir ?? null,
+  });
+}
+
+export async function notebookStopKernel(sessionId: string): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  return invoke<boolean>('notebook_stop_kernel', { sessionId });
+}
+
+export async function notebookInspectVariables(
+  sessionId: string
+): Promise<NotebookVariable[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<NotebookVariable[]>('notebook_inspect_variables', {
+    sessionId,
+  });
+}
+
+export async function subscribeNotebookEvents(
+  handler: (event: NotebookKernelEvent) => void
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<NotebookKernelEvent>('prism://notebook-event', (e) => {
+    handler(e.payload);
+  });
 }
 
 export async function formatCodeDocument(
