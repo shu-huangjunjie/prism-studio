@@ -25,6 +25,7 @@ import {
   revealInExplorer,
 } from '@/api/client';
 import { FileBadge } from '@/components/FileBadge';
+import { useExternalFileWatch } from '@/hooks/useExternalFileWatch';
 import type {
   OfficePdfPreviewPayload,
   OfficeStructuredPreview,
@@ -121,6 +122,7 @@ export interface OfficePaneProps {
   sizeBytes?: number;
   assetBaseUrl: string;
   isActive?: boolean;
+  externalCheckTick?: number;
   onOpenGeneratedMarkdown?: (params: {
     suggestedName: string;
     markdown: string;
@@ -135,6 +137,7 @@ export const OfficePane: React.FC<OfficePaneProps> = ({
   sizeBytes,
   assetBaseUrl,
   isActive = true,
+  externalCheckTick = 0,
   onOpenGeneratedMarkdown,
 }) => {
   const ext = useMemo(() => getFileExtension(name || filePath) || (language || '').toLowerCase(), [filePath, language, name]);
@@ -282,6 +285,18 @@ export const OfficePane: React.FC<OfficePaneProps> = ({
       void loadStructuredPreview();
     }
   }, [viewMode, loadPdfPreview, loadStructuredPreview]);
+
+  useExternalFileWatch({
+    filePath,
+    enabled: true,
+    isActive,
+    externalCheckTick,
+    debounceMs: 320,
+    allowEmpty: false,
+    onExternalChange: () => {
+      handleRefresh();
+    },
+  });
 
   const handleOpenExternal = useCallback(async () => {
     setActionError(null);

@@ -17,6 +17,22 @@ const mockRevealInExplorer = vi.fn();
 const mockPickImageFiles = vi.fn();
 const mockImportMarkdownImage = vi.fn();
 const mockImportClipboardMarkdownImages = vi.fn();
+const mockInspectPath = vi.fn();
+const mdTauriListeners = new Map<string, Set<(ev: { payload: unknown }) => void>>();
+
+vi.mock('@tauri-apps/api/event', () => ({
+  listen: vi.fn(async (eventName: string, cb: (ev: { payload: unknown }) => void) => {
+    let set = mdTauriListeners.get(eventName);
+    if (!set) {
+      set = new Set();
+      mdTauriListeners.set(eventName, set);
+    }
+    set.add(cb);
+    return () => {
+      set?.delete(cb);
+    };
+  }),
+}));
 
 vi.mock('@/api/client', () => ({
   isTauriRuntime: () => mockIsTauri,
@@ -30,6 +46,7 @@ vi.mock('@/api/client', () => ({
   importMarkdownImage: (...args: unknown[]) => mockImportMarkdownImage(...args),
   importClipboardMarkdownImages: (...args: unknown[]) =>
     mockImportClipboardMarkdownImages(...args),
+  inspectPath: (...args: unknown[]) => mockInspectPath(...args),
   openInContextVault: vi.fn(),
 }));
 
@@ -714,5 +731,97 @@ describe('MarkdownPane native edit, split live preview, and direct save', () => 
       outputPdfPath: string;
     };
     expect(secondCall.outputPdfPath).toBe('D:\\thesis\\口播逐字稿.pdf');
+  });
+
+  it('auto-refreshes only the modified embedded image when an external agent overwrites a figure on disk', async () => {
+    mockIsTauri = true;
+    mdTauriListeners.clear();
+    mockReadMarkdownDocument.mockResolvedValue({
+      name: 'paper.md',
+      path: 'D:\\thesis\\paper.md',
+      slashPath: 'D:/thesis/paper.md',
+      parentSlashPath: 'D:/thesis',
+      content: '# 论文\n\n![图1](images/fig1.png)\n\n![图2](images/fig2.png)',
+      sizeBytes: 120,
+      modifiedMs: 1700000000000,
+    });
+
+    const mtimes: Record<string, number> = {
+      'd:/thesis/images/fig1.png': 1700000001000,
+      'd:/thesis/images/fig2.png': 1700000001000,
+    };
+    mockInspectPath.mockImplementation(async (p: string) => {
+      const slash = p.replace(/\\/g, '/');
+      return {
+        name: slash.split('/').pop() || 'img.png',
+        path: p,
+        slashPath: slash,
+        kind: 'image',
+        sizeBytes: 51200,
+        modifiedMs: mtimes[slash.toLowerCase()] ?? 1700000001000,
+      };
+    });
+
+    render(
+      <MarkdownPane
+        tabId="D:\\thesis\\paper.md"
+        filePath="D:\\thesis\\paper.md"
+        initialName="paper.md"
+        assetBaseUrl="http://127.0.0.1:45678/fs/tok"
+        theme="light"
+        fontSize={16}
+        contentWidth="comfortable"
+        isActive={true}
+        externalCheckTick={0}
+        onOpenLocalPath={vi.fn()}
+        runtimes={[]}
+        preferredPython={null}
+        onChangePreferredPython={vi.fn()}
+        isRunning={false}
+        onRunCode={vi.fn()}
+        onStopRun={vi.fn()}
+      />
+    );
+
+    const img1 = (await screen.findByAltText('图1')) as HTMLImageElement;
+    const img2 = screen.getByAltText('图2') as HTMLImageElement;
+    expect(img1.getAttribute('src')).toBe(
+      'http://127.0.0.1:45678/fs/tok/D:/thesis/images/fig1.png'
+    );
+    expect(img2.getAttribute('src')).toBe(
+      'http://127.0.0.1:45678/fs/tok/D:/thesis/images/fig2.png'
+    );
+
+    // Wait for initial metadata baseline seed
+    await waitFor(() => {
+      expect(mockInspectPath).toHaveBeenCalledTimes(2);
+    });
+
+    // External agent regenerates ONLY fig1.png without editing paper.md
+    mtimes['d:/thesis/images/fig1.png'] = 1700000099000;
+    await act(async () => {
+      const cbs = mdTauriListeners.get('workspace-file-modified');
+      cbs?.forEach((cb) =>
+        cb({
+          payload: {
+            rootPath: 'D:\\thesis',
+            paths: ['D:\\thesis\\images\\fig1.png'],
+          },
+        })
+      );
+      await new Promise((r) => setTimeout(r, 240));
+    });
+
+    await waitFor(() => {
+      const refreshed1 = screen.getByAltText('图1') as HTMLImageElement;
+      expect(refreshed1.getAttribute('src')).toBe(
+        'http://127.0.0.1:45678/fs/tok/D:/thesis/images/fig1.png?v=1700000099000'
+      );
+    });
+    // Untouched fig2.png stays cleanly without unnecessary cache-bust
+    const untouched2 = screen.getByAltText('图2') as HTMLImageElement;
+    expect(untouched2.getAttribute('src')).toBe(
+      'http://127.0.0.1:45678/fs/tok/D:/thesis/images/fig2.png'
+    );
   });
 });

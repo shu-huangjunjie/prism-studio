@@ -21,6 +21,34 @@ export function buildAssetStreamUrl(assetBaseUrl: string, slashPath: string): st
   return `${assetBaseUrl}/${encodeSlashPathForStream(slashPath)}`;
 }
 
+export function appendAssetVersion(
+  url: string,
+  version?: string | number | null
+): string {
+  if (!url || version === undefined || version === null || version === '' || version === 0) {
+    return url;
+  }
+  const trimmed = url.trim();
+  if (/^(data:|blob:|mailto:|tel:)/i.test(trimmed)) {
+    return trimmed;
+  }
+  const hashIdx = trimmed.indexOf('#');
+  const beforeHash = hashIdx >= 0 ? trimmed.slice(0, hashIdx) : trimmed;
+  const hashPart = hashIdx >= 0 ? trimmed.slice(hashIdx) : '';
+  const qIdx = beforeHash.indexOf('?');
+  const vParam = `v=${encodeURIComponent(String(version))}`;
+  if (qIdx < 0) {
+    return `${beforeHash}?${vParam}${hashPart}`;
+  }
+  const base = beforeHash.slice(0, qIdx);
+  const existingParams = beforeHash
+    .slice(qIdx + 1)
+    .split('&')
+    .filter((seg) => seg && !seg.startsWith('v='));
+  existingParams.push(vParam);
+  return `${base}?${existingParams.join('&')}${hashPart}`;
+}
+
 export function resolveRelativeSlashPath(baseDirSlash: string, relativeHref: string): string {
   let decodedHref = relativeHref;
   try {

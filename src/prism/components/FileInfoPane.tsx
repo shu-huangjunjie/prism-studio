@@ -16,6 +16,7 @@ import {
   revealInExplorer,
 } from '@/api/client';
 import { FileBadge } from '@/components/FileBadge';
+import { useExternalFileWatch } from '@/hooks/useExternalFileWatch';
 import type { DocKind, FileTextPreviewPayload } from '@/types';
 import { formatFileSize } from '@/utils/pathUtils';
 
@@ -25,6 +26,8 @@ interface FileInfoPaneProps {
   kind: Exclude<DocKind, 'folder'>;
   language?: string;
   sizeBytes?: number;
+  isActive?: boolean;
+  externalCheckTick?: number;
   oversizedCodeWarning?: boolean;
   onForceOpenInCodeEditor?: () => void;
 }
@@ -126,10 +129,13 @@ export const FileInfoPane: React.FC<FileInfoPaneProps> = ({
   kind,
   language,
   sizeBytes,
+  isActive = true,
+  externalCheckTick = 0,
   oversizedCodeWarning = false,
   onForceOpenInCodeEditor,
 }) => {
   const [preview, setPreview] = useState<FileTextPreviewPayload | null>(null);
+  const [liveSizeBytes, setLiveSizeBytes] = useState<number | undefined>(sizeBytes);
   const [loadingPreview, setLoadingPreview] = useState(false);
   const [previewError, setPreviewError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -159,6 +165,7 @@ export const FileInfoPane: React.FC<FileInfoPaneProps> = ({
     setPreview(null);
     setPreviewError(null);
     setActionError(null);
+    setLiveSizeBytes(sizeBytes);
     if (
       isTauriRuntime() &&
       !oversizedCodeWarning &&
@@ -167,6 +174,20 @@ export const FileInfoPane: React.FC<FileInfoPaneProps> = ({
       void loadPreview();
     }
   }, [filePath, sizeBytes, oversizedCodeWarning, loadPreview]);
+
+  useExternalFileWatch({
+    filePath,
+    enabled: true,
+    isActive,
+    externalCheckTick,
+    allowEmpty: true,
+    onExternalChange: ({ sizeBytes: nextSize }) => {
+      setLiveSizeBytes(nextSize);
+      if (isTauriRuntime() && (!oversizedCodeWarning || preview !== null)) {
+        void loadPreview();
+      }
+    },
+  });
 
   const handleOpenExternal = async () => {
     setActionError(null);
@@ -190,7 +211,7 @@ export const FileInfoPane: React.FC<FileInfoPaneProps> = ({
     window.setTimeout(() => setCopiedPreview(false), 1600);
   };
 
-  const displaySize = preview?.sizeBytes ?? sizeBytes;
+  const displaySize = preview?.sizeBytes ?? liveSizeBytes;
 
   return (
     <div className="h-full w-full flex flex-col overflow-hidden">

@@ -9,7 +9,12 @@ import {
 } from 'lucide-react';
 import { isTauriRuntime, openFileInSystem, revealInExplorer } from '@/api/client';
 import { FileBadge } from '@/components/FileBadge';
-import { buildAssetStreamUrl, formatFileSize } from '@/utils/pathUtils';
+import { useExternalFileWatch } from '@/hooks/useExternalFileWatch';
+import {
+  appendAssetVersion,
+  buildAssetStreamUrl,
+  formatFileSize,
+} from '@/utils/pathUtils';
 
 export interface ParsedMesh {
   positions: Float32Array; // centered & normalized to radius ~1
@@ -273,6 +278,8 @@ export interface Model3DPaneProps {
   language?: string;
   sizeBytes?: number;
   assetBaseUrl: string;
+  isActive?: boolean;
+  externalCheckTick?: number;
 }
 
 export const Model3DPane: React.FC<Model3DPaneProps> = ({
@@ -282,15 +289,34 @@ export const Model3DPane: React.FC<Model3DPaneProps> = ({
   language,
   sizeBytes,
   assetBaseUrl,
+  isActive = true,
+  externalCheckTick = 0,
 }) => {
   const ext = useMemo(() => {
     const idx = name.lastIndexOf('.');
     return idx > 0 ? name.slice(idx + 1).toLowerCase() : (language || 'stl').toLowerCase();
   }, [language, name]);
+  const [reloadKey, setReloadKey] = useState(0);
   const streamUrl = useMemo(
-    () => buildAssetStreamUrl(assetBaseUrl, slashPath),
-    [assetBaseUrl, slashPath]
+    () => appendAssetVersion(buildAssetStreamUrl(assetBaseUrl, slashPath), reloadKey),
+    [assetBaseUrl, reloadKey, slashPath]
   );
+
+  useEffect(() => {
+    setReloadKey(0);
+  }, [filePath]);
+
+  useExternalFileWatch({
+    filePath,
+    enabled: true,
+    isActive,
+    externalCheckTick,
+    debounceMs: 240,
+    allowEmpty: false,
+    onExternalChange: ({ modifiedMs }) => {
+      setReloadKey((prev) => Math.max(prev + 1, modifiedMs || Date.now()));
+    },
+  });
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [mesh, setMesh] = useState<ParsedMesh | null>(null);

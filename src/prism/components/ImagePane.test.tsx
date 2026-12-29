@@ -1,8 +1,41 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import type { FileTreeNode } from '@/types';
 import { findSiblingImagesInTrees } from '@/utils/workspaceUtils';
 import { ImagePane, type ImageGalleryItem } from './ImagePane';
+
+let mockIsTauri = false;
+const mockInspectPath = vi.fn();
+const tauriListeners = new Map<string, Set<(ev: { payload: unknown }) => void>>();
+
+vi.mock('@tauri-apps/api/event', () => ({
+  listen: vi.fn(async (eventName: string, cb: (ev: { payload: unknown }) => void) => {
+    let set = tauriListeners.get(eventName);
+    if (!set) {
+      set = new Set();
+      tauriListeners.set(eventName, set);
+    }
+    set.add(cb);
+    return () => {
+      set?.delete(cb);
+    };
+  }),
+}));
+
+vi.mock('@/api/client', async () => {
+  const actual = await vi.importActual<typeof import('@/api/client')>('@/api/client');
+  return {
+    ...actual,
+    isTauriRuntime: () => mockIsTauri,
+    inspectPath: (...args: unknown[]) => mockInspectPath(...args),
+  };
+});
+
+beforeEach(() => {
+  mockIsTauri = false;
+  mockInspectPath.mockReset();
+  tauriListeners.clear();
+});
 
 afterEach(cleanup);
 
@@ -259,5 +292,84 @@ describe('ImagePane keyboard and gallery navigation', () => {
 
     const siblings = findSiblingImagesInTrees([root], 'd:/proj/png/fig1.png');
     expect(siblings.map((n) => n.name)).toEqual(['fig1.png', 'fig2.png']);
+  });
+});
+
+describe('ImagePane real-time external image reload', () => {
+  it('auto-reloads image URL and file size when workspace-file-modified or externalCheckTick detects disk changes', async () => {
+    mockIsTauri = true;
+    let currentMtime = 1700000001000;
+    let currentSize = 102400;
+    mockInspectPath.mockImplementation(async (p: string) => ({
+      name: 'fig1.png',
+      path: p,
+      slashPath: p.replace(/\\/g, '/'),
+      kind: 'image',
+      sizeBytes: currentSize,
+      modifiedMs: currentMtime,
+    }));
+
+    const { rerender } = render(
+      <ImagePane
+        filePath={SIBLING_IMAGES[0].path}
+        slashPath={SIBLING_IMAGES[0].slashPath}
+        name={SIBLING_IMAGES[0].name}
+        sizeBytes={102400}
+        assetBaseUrl="http://127.0.0.1:45678/fs/tok"
+        isActive={true}
+        externalCheckTick={0}
+      />
+    );
+
+    await waitFor(() => {
+      expect(mockInspectPath).toHaveBeenCalledTimes(1);
+    });
+    const imgBefore = screen.getByAltText('fig1.png') as HTMLImageElement;
+    expect(imgBefore.getAttribute('src')).toBe(
+      'http://127.0.0.1:45678/fs/tok/D:/huangjunjie/figs/fig1.png?v=0'
+    );
+
+    // 1. Simulate external Agent overwriting fig1.png -> kernel watcher emits workspace-file-modified
+    currentMtime = 1700000005000;
+    currentSize = 204800;
+    await act(async () => {
+      const cbs = tauriListeners.get('workspace-file-modified');
+      cbs?.forEach((cb) =>
+        cb({
+          payload: {
+            rootPath: 'D:\\huangjunjie',
+            paths: ['D:\\huangjunjie\\figs\\fig1.png'],
+          },
+        })
+      );
+      await new Promise((r) => setTimeout(r, 200));
+    });
+
+    await waitFor(() => {
+      const imgAfter = screen.getByAltText('fig1.png') as HTMLImageElement;
+      expect(imgAfter.getAttribute('src')).toContain('?v=1700000005000');
+    });
+    expect(screen.getByText('200.0 KB')).toBeTruthy();
+
+    // 2. Simulate another external overwrite caught via window focus / externalCheckTick
+    currentMtime = 1700000009000;
+    currentSize = 307200;
+    rerender(
+      <ImagePane
+        filePath={SIBLING_IMAGES[0].path}
+        slashPath={SIBLING_IMAGES[0].slashPath}
+        name={SIBLING_IMAGES[0].name}
+        sizeBytes={102400}
+        assetBaseUrl="http://127.0.0.1:45678/fs/tok"
+        isActive={true}
+        externalCheckTick={1}
+      />
+    );
+
+    await waitFor(() => {
+      const imgFocus = screen.getByAltText('fig1.png') as HTMLImageElement;
+      expect(imgFocus.getAttribute('src')).toContain('?v=1700000009000');
+    });
+    expect(screen.getByText('300.0 KB')).toBeTruthy();
   });
 });

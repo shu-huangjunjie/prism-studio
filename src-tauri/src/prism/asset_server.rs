@@ -155,7 +155,8 @@ fn handle_connection(
                  Content-Range: bytes {start}-{end}/{total_len}\r\n\
                  Accept-Ranges: bytes\r\n\
                  Access-Control-Allow-Origin: *\r\n\
-                 Cache-Control: private, max-age=30\r\n\
+                 Cache-Control: no-store, no-cache, must-revalidate\r\n\
+                 Pragma: no-cache\r\n\
                  Connection: close\r\n\r\n"
             );
             writer.write_all(header.as_bytes())?;
@@ -174,7 +175,8 @@ fn handle_connection(
          Accept-Ranges: bytes\r\n\
          Access-Control-Allow-Origin: *\r\n\
          Content-Disposition: inline\r\n\
-         Cache-Control: private, max-age=30\r\n\
+         Cache-Control: no-store, no-cache, must-revalidate\r\n\
+         Pragma: no-cache\r\n\
          Connection: close\r\n\r\n"
     );
     writer.write_all(header.as_bytes())?;
@@ -332,5 +334,47 @@ mod tests {
         assert_eq!(parse_byte_range("bytes=500-", 1000), Some((500, 999)));
         assert_eq!(parse_byte_range("bytes=-200", 1000), Some((800, 999)));
         assert_eq!(parse_byte_range("bytes=1200-1300", 1000), None);
+    }
+
+    #[test]
+    fn serves_latest_modified_file_with_no_store_cache_headers() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "prism_asset_nocache_{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&tmp_dir).expect("create tmp dir");
+        let img_path = tmp_dir.join("fig.png");
+        std::fs::write(&img_path, b"PNG_V1").expect("write v1");
+
+        let server = AssetServer::start().expect("start asset server");
+        server.authorize_dir(&tmp_dir);
+
+        let slash = img_path.to_string_lossy().replace('\\', "/");
+        let fetch = |query: &str| -> String {
+            let mut stream =
+                TcpStream::connect(("127.0.0.1", server.port)).expect("connect loopback");
+            let req = format!(
+                "GET /fs/{}/{}{} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+                server.token, slash, query
+            );
+            stream.write_all(req.as_bytes()).expect("send req");
+            let mut resp = String::new();
+            stream.read_to_string(&mut resp).expect("read resp");
+            resp
+        };
+
+        let r1 = fetch("?v=1");
+        assert!(r1.contains("200 OK"), "unexpected status: {r1}");
+        assert!(
+            r1.contains("Cache-Control: no-store, no-cache, must-revalidate"),
+            "missing no-store header: {r1}"
+        );
+        assert!(r1.ends_with("PNG_V1"));
+
+        std::fs::write(&img_path, b"PNG_V2_UPDATED").expect("overwrite v2");
+        let r2 = fetch("?v=2");
+        assert!(r2.ends_with("PNG_V2_UPDATED"), "expected updated bytes: {r2}");
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

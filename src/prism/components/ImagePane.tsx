@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { listen } from '@tauri-apps/api/event';
 import {
   ChevronLeft,
   ChevronRight,
@@ -11,6 +12,7 @@ import {
   Sparkles,
 } from 'lucide-react';
 import {
+  inspectPath,
   isTauriRuntime,
   openFileInSystem,
   revealInExplorer,
@@ -24,6 +26,7 @@ import {
 } from '@/utils/sharpImageRenderer';
 import {
   getParentDirPath,
+  isPathInsideRoot,
   normalizePathKey,
   pathsEqual,
 } from '@/utils/workspaceUtils';
@@ -42,6 +45,7 @@ interface ImagePaneProps {
   sizeBytes?: number;
   assetBaseUrl: string;
   isActive?: boolean;
+  externalCheckTick?: number;
   siblingImages?: ImageGalleryItem[];
   onNavigateImage?: (item: ImageGalleryItem) => void;
 }
@@ -55,6 +59,24 @@ const SHARP_MODE_STORAGE_KEY = 'prism_img_sharp_render_v1';
 
 // Cache sibling image lists for standalone files opened outside mounted workspace roots
 const standaloneSiblingCache = new Map<string, ImageGalleryItem[]>();
+// Persist latest per-path cache-busting revision across ↑/↓ flips and tab switches
+const liveImageRevisionMap = new Map<string, number>();
+
+function getStoredImageRevision(path: string): number {
+  return liveImageRevisionMap.get(normalizePathKey(path)) ?? 0;
+}
+
+function bumpStoredImageRevision(path: string, hint?: number): number {
+  const key = normalizePathKey(path);
+  const prev = liveImageRevisionMap.get(key) ?? 0;
+  const candidate =
+    typeof hint === 'number' && Number.isFinite(hint) && hint > prev
+      ? hint
+      : prev + 1;
+  const next = Math.max(prev + 1, candidate);
+  liveImageRevisionMap.set(key, next);
+  return next;
+}
 
 function loadSavedSharpMode(): boolean {
   try {
@@ -106,10 +128,17 @@ export const ImagePane: React.FC<ImagePaneProps> = ({
   sizeBytes,
   assetBaseUrl,
   isActive = true,
+  externalCheckTick = 0,
   siblingImages,
   onNavigateImage,
 }) => {
-  const [reloadKey, setReloadKey] = useState(0);
+  const [reloadKey, setReloadKey] = useState<number>(() =>
+    getStoredImageRevision(filePath)
+  );
+  const [liveSizeBytes, setLiveSizeBytes] = useState<number | undefined>(
+    sizeBytes
+  );
+  const [syncBadge, setSyncBadge] = useState<string | null>(null);
   const [zoom, setZoom] = useState<number | 'fit'>('fit');
   const [bgMode, setBgMode] = useState<BgMode>('checker');
   const [dimensions, setDimensions] = useState<{ w: number; h: number } | null>(
@@ -143,6 +172,15 @@ export const ImagePane: React.FC<ImagePaneProps> = ({
   const dimensionsRef = useRef<{ w: number; h: number } | null>(dimensions);
   const dprRef = useRef<number>(dpr);
   const effectiveFitScaleRef = useRef<number | null>(null);
+  const lastDiskMetaRef = useRef<{
+    pathKey: string;
+    modifiedMs: number;
+    sizeBytes: number;
+  } | null>(null);
+  const diskCheckInFlightRef = useRef<boolean>(false);
+  const syncBadgeTimerRef = useRef<number | null>(null);
+  const retryTimerRef = useRef<number | null>(null);
+  const errorRetryCountRef = useRef<number>(0);
   const panStateRef = useRef<{
     startX: number;
     startY: number;
@@ -164,7 +202,216 @@ export const ImagePane: React.FC<ImagePaneProps> = ({
     setActionError(null);
     setZoom('fit');
     setSharpCanvasReadyKey(null);
+    setLiveSizeBytes(sizeBytes);
+    setReloadKey(getStoredImageRevision(filePath));
+    errorRetryCountRef.current = 0;
+    lastDiskMetaRef.current = null;
+    if (retryTimerRef.current !== null) {
+      window.clearTimeout(retryTimerRef.current);
+      retryTimerRef.current = null;
+    }
+  }, [filePath, sizeBytes]);
+
+  useEffect(() => {
+    return () => {
+      if (syncBadgeTimerRef.current !== null) {
+        window.clearTimeout(syncBadgeTimerRef.current);
+      }
+      if (retryTimerRef.current !== null) {
+        window.clearTimeout(retryTimerRef.current);
+      }
+    };
+  }, []);
+
+  const flashSyncBadge = useCallback((msg: string) => {
+    setSyncBadge(msg);
+    if (syncBadgeTimerRef.current !== null) {
+      window.clearTimeout(syncBadgeTimerRef.current);
+    }
+    syncBadgeTimerRef.current = window.setTimeout(() => {
+      setSyncBadge(null);
+    }, 2200);
+  }, []);
+
+  // Check disk metadata (mtime + size) and reload image seamlessly when modified externally
+  const checkImageDiskUpdate = useCallback(
+    async (forceReload = false) => {
+      if (!isTauriRuntime() || diskCheckInFlightRef.current) return;
+      diskCheckInFlightRef.current = true;
+      const targetPath = filePath;
+      const targetKey = normalizePathKey(targetPath);
+      try {
+        const desc = await inspectPath(targetPath);
+        if (!desc) return;
+
+        const prev = lastDiskMetaRef.current;
+        const isBaseline = !prev || prev.pathKey !== targetKey;
+        const metaChanged =
+          !isBaseline &&
+          (desc.modifiedMs !== prev.modifiedMs ||
+            desc.sizeBytes !== prev.sizeBytes);
+
+        lastDiskMetaRef.current = {
+          pathKey: targetKey,
+          modifiedMs: desc.modifiedMs,
+          sizeBytes: desc.sizeBytes,
+        };
+        setLiveSizeBytes(desc.sizeBytes);
+
+        // If external writer is mid-truncate (0 bytes), wait briefly and retry once
+        if (desc.sizeBytes === 0 && (forceReload || metaChanged)) {
+          if (retryTimerRef.current !== null) {
+            window.clearTimeout(retryTimerRef.current);
+          }
+          retryTimerRef.current = window.setTimeout(() => {
+            retryTimerRef.current = null;
+            void checkImageDiskUpdate(true);
+          }, 260);
+          return;
+        }
+
+        if (forceReload || metaChanged) {
+          errorRetryCountRef.current = 0;
+          const nextRev = bumpStoredImageRevision(
+            targetPath,
+            desc.modifiedMs || Date.now()
+          );
+          setLoadError(null);
+          setSharpCanvasReadyKey(null);
+          setReloadKey(nextRev);
+          flashSyncBadge('图片已同步更新');
+        }
+      } catch {
+        // Ignore transient sharing violation while an external process is writing the file
+        if (forceReload) {
+          const nextRev = bumpStoredImageRevision(targetPath, Date.now());
+          setLoadError(null);
+          setSharpCanvasReadyKey(null);
+          setReloadKey(nextRev);
+          flashSyncBadge('图片已同步更新');
+        }
+      } finally {
+        diskCheckInFlightRef.current = false;
+      }
+    },
+    [filePath, flashSyncBadge]
+  );
+
+  // Record initial mtime/size baseline when image mounts or switches
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let cancelled = false;
+    const targetPath = filePath;
+    const targetKey = normalizePathKey(targetPath);
+    void inspectPath(targetPath)
+      .then((desc) => {
+        if (cancelled || !desc) return;
+        const prev = lastDiskMetaRef.current;
+        lastDiskMetaRef.current = {
+          pathKey: targetKey,
+          modifiedMs: desc.modifiedMs,
+          sizeBytes: desc.sizeBytes,
+        };
+        setLiveSizeBytes(desc.sizeBytes);
+        // If file was modified while we weren't viewing it (e.g. flipped away & back),
+        // compare against stored revision and refresh automatically
+        const storedRev = getStoredImageRevision(targetPath);
+        if (
+          !prev &&
+          desc.modifiedMs > 0 &&
+          storedRev > 0 &&
+          desc.modifiedMs > storedRev
+        ) {
+          const nextRev = bumpStoredImageRevision(targetPath, desc.modifiedMs);
+          setSharpCanvasReadyKey(null);
+          setReloadKey(nextRev);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
   }, [filePath]);
+
+  // Real-time OS file watcher (kernel ReadDirectoryChangesW) for instant image auto-reload
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let disposed = false;
+    let unlistenModified: (() => void) | undefined;
+    let unlistenTree: (() => void) | undefined;
+    let checkTimer: number | null = null;
+
+    const scheduleCheck = (delayMs: number, force: boolean) => {
+      if (checkTimer !== null) window.clearTimeout(checkTimer);
+      checkTimer = window.setTimeout(() => {
+        checkTimer = null;
+        void checkImageDiskUpdate(force);
+      }, delayMs);
+    };
+
+    listen<{ rootPath: string; paths?: string[] }>(
+      'workspace-file-modified',
+      (ev) => {
+        const changedPaths = ev.payload?.paths ?? [];
+        const rootPath = ev.payload?.rootPath ?? '';
+        // Bump stored revision for ANY sibling image modified in background so ↑/↓ always stays fresh
+        for (const p of changedPaths) {
+          if (!pathsEqual(p, filePath)) {
+            bumpStoredImageRevision(p, Date.now());
+          }
+        }
+        const matchedExact = changedPaths.some((p) => pathsEqual(p, filePath));
+        const matchedBroadcast =
+          changedPaths.length === 0 &&
+          Boolean(rootPath) &&
+          isPathInsideRoot(filePath, rootPath);
+        if (matchedExact) {
+          scheduleCheck(140, true);
+        } else if (matchedBroadcast) {
+          scheduleCheck(200, false);
+        }
+      }
+    )
+      .then((fn) => {
+        if (disposed) fn();
+        else unlistenModified = fn;
+      })
+      .catch(() => {});
+
+    listen<{ rootPath: string }>('workspace-fs-changed', (ev) => {
+      const changedRoot = ev.payload?.rootPath;
+      if (changedRoot && isPathInsideRoot(filePath, changedRoot)) {
+        scheduleCheck(240, false);
+      }
+    })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlistenTree = fn;
+      })
+      .catch(() => {});
+
+    return () => {
+      disposed = true;
+      unlistenModified?.();
+      unlistenTree?.();
+      if (checkTimer !== null) window.clearTimeout(checkTimer);
+    };
+  }, [checkImageDiskUpdate, filePath]);
+
+  // Refresh check when Agent mutates files, window regains focus, or user returns to this tab
+  useEffect(() => {
+    if (externalCheckTick <= 0) return;
+    void checkImageDiskUpdate(false);
+  }, [checkImageDiskUpdate, externalCheckTick]);
+
+  const prevActiveRef = useRef<boolean>(isActive);
+  useEffect(() => {
+    const becameActive = isActive && !prevActiveRef.current;
+    prevActiveRef.current = isActive;
+    if (becameActive) {
+      void checkImageDiskUpdate(false);
+    }
+  }, [checkImageDiskUpdate, isActive]);
 
   // Measure viewport size and track live DPR changes (including moving between 175% laptop & 100% monitor)
   useEffect(() => {
@@ -313,7 +560,8 @@ export const ImagePane: React.FC<ImagePaneProps> = ({
         arr.findIndex((other) => other && pathsEqual(other.path, item.path)) === idx
     );
     toPreload.forEach((item) => {
-      const url = `${buildAssetStreamUrl(assetBaseUrl, item.slashPath)}?v=0`;
+      const rev = getStoredImageRevision(item.path);
+      const url = `${buildAssetStreamUrl(assetBaseUrl, item.slashPath)}?v=${rev}`;
       const img = new window.Image();
       if (/^https?:\/\//i.test(url)) {
         img.crossOrigin = 'anonymous';
@@ -583,12 +831,17 @@ export const ImagePane: React.FC<ImagePaneProps> = ({
               {dimensions.w} × {dimensions.h}
             </span>
           )}
-          {typeof sizeBytes === 'number' && sizeBytes > 0 && (
+          {typeof liveSizeBytes === 'number' && liveSizeBytes > 0 && (
             <span
               className="hidden sm:inline font-mono text-[10.5px] shrink-0"
               style={{ color: 'var(--dp-text-muted)' }}
             >
-              {formatFileSize(sizeBytes)}
+              {formatFileSize(liveSizeBytes)}
+            </span>
+          )}
+          {syncBadge && (
+            <span className="px-1.5 py-0.5 rounded-full bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 text-[10.5px] font-semibold shrink-0">
+              ✓ {syncBadge}
             </span>
           )}
         </div>
@@ -768,8 +1021,15 @@ export const ImagePane: React.FC<ImagePaneProps> = ({
           <button
             type="button"
             onClick={() => {
+              errorRetryCountRef.current = 0;
               setLoadError(null);
-              setReloadKey((k) => k + 1);
+              setSharpCanvasReadyKey(null);
+              if (isTauriRuntime()) {
+                void checkImageDiskUpdate(true);
+              } else {
+                const nextRev = bumpStoredImageRevision(filePath, Date.now());
+                setReloadKey(nextRev);
+              }
             }}
             title="重新加载图片"
             className="p-1 rounded border hover:opacity-85 transition"
@@ -905,13 +1165,30 @@ export const ImagePane: React.FC<ImagePaneProps> = ({
                   const img = e.currentTarget;
                   const w = img.naturalWidth || img.clientWidth || 800;
                   const h = img.naturalHeight || img.clientHeight || 600;
+                  errorRetryCountRef.current = 0;
                   setDimensions({ w, h });
                   setLoadError(null);
                   setImageLoadSeq((s) => s + 1);
                 }}
-                onError={() =>
-                  setLoadError('图片格式暂不被 WebView 原生支持，或文件路径已变更。')
-                }
+                onError={() => {
+                  if (errorRetryCountRef.current < 1 && isTauriRuntime()) {
+                    errorRetryCountRef.current += 1;
+                    if (retryTimerRef.current !== null) {
+                      window.clearTimeout(retryTimerRef.current);
+                    }
+                    retryTimerRef.current = window.setTimeout(() => {
+                      retryTimerRef.current = null;
+                      const nextRev = bumpStoredImageRevision(
+                        filePath,
+                        Date.now()
+                      );
+                      setSharpCanvasReadyKey(null);
+                      setReloadKey(nextRev);
+                    }, 350);
+                    return;
+                  }
+                  setLoadError('图片格式暂不被 WebView 原生支持，或文件路径已变更。');
+                }}
                 style={
                   isSharpCanvasActive
                     ? { display: 'none' }

@@ -7,6 +7,7 @@ import { GitPanel } from './GitPanel';
 
 vi.mock('@/api/client', () => ({
   isTauriRuntime: () => true,
+  inspectPath: vi.fn().mockResolvedValue(null),
   openFileInSystem: vi.fn(),
   revealInExplorer: vi.fn(),
   pickSaveDocument: vi.fn(),

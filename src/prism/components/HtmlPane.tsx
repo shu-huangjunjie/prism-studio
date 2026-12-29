@@ -1,23 +1,58 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { open as shellOpen } from '@tauri-apps/plugin-shell';
 import { ExternalLink, FolderSearch, Minus, Plus, RefreshCw } from 'lucide-react';
 import { isTauriRuntime, revealInExplorer } from '@/api/client';
-import { buildAssetStreamUrl } from '@/utils/pathUtils';
+import { useExternalFileWatch } from '@/hooks/useExternalFileWatch';
+import { appendAssetVersion, buildAssetStreamUrl } from '@/utils/pathUtils';
 
 interface HtmlPaneProps {
   filePath: string;
   slashPath: string;
   assetBaseUrl: string;
+  isActive?: boolean;
+  externalCheckTick?: number;
 }
 
 export const HtmlPane: React.FC<HtmlPaneProps> = ({
   filePath,
   slashPath,
   assetBaseUrl,
+  isActive = true,
+  externalCheckTick = 0,
 }) => {
   const [reloadKey, setReloadKey] = useState(0);
   const [zoom, setZoom] = useState(1);
-  const streamUrl = buildAssetStreamUrl(assetBaseUrl, slashPath);
+  const [syncBadge, setSyncBadge] = useState<string | null>(null);
+  const syncTimerRef = useRef<number | null>(null);
+  const streamUrl = appendAssetVersion(
+    buildAssetStreamUrl(assetBaseUrl, slashPath),
+    reloadKey
+  );
+
+  useEffect(() => {
+    return () => {
+      if (syncTimerRef.current !== null) {
+        window.clearTimeout(syncTimerRef.current);
+      }
+    };
+  }, []);
+
+  useExternalFileWatch({
+    filePath,
+    enabled: true,
+    isActive,
+    externalCheckTick,
+    watchSiblingDir: true,
+    allowEmpty: false,
+    onExternalChange: ({ modifiedMs }) => {
+      setReloadKey((prev) => Math.max(prev + 1, modifiedMs || Date.now()));
+      setSyncBadge('已同步更新');
+      if (syncTimerRef.current !== null) {
+        window.clearTimeout(syncTimerRef.current);
+      }
+      syncTimerRef.current = window.setTimeout(() => setSyncBadge(null), 2000);
+    },
+  });
 
   return (
     <div className="h-full w-full flex flex-col overflow-hidden">
@@ -29,9 +64,16 @@ export const HtmlPane: React.FC<HtmlPaneProps> = ({
           color: 'var(--dp-text-secondary)',
         }}
       >
-        <span className="truncate font-medium" title={filePath}>
-          🧪 交互式网页讲义：{filePath}
-        </span>
+        <div className="flex items-center gap-2 min-w-0">
+          <span className="truncate font-medium" title={filePath}>
+            🧪 交互式网页讲义：{filePath}
+          </span>
+          {syncBadge && (
+            <span className="px-1.5 py-0.5 rounded-full bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 text-[10.5px] font-semibold shrink-0">
+              ✓ {syncBadge}
+            </span>
+          )}
+        </div>
 
         <div className="flex items-center gap-1.5 shrink-0">
           <div

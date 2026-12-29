@@ -3,14 +3,22 @@ import katex from 'katex';
 import hljs from 'highlight.js/lib/common';
 import type { HeadingItem } from '@/types';
 import {
+  appendAssetVersion,
   buildAssetStreamUrl,
   isExternalUrl,
   resolveRelativeSlashPath,
 } from '@/utils/pathUtils';
+import { normalizePathKey } from '@/utils/workspaceUtils';
+
+export interface MarkdownImageVersionOptions {
+  defaultVersion?: number;
+  byPath?: Readonly<Record<string, number>>;
+}
 
 export interface RenderedMarkdownResult {
   html: string;
   headings: HeadingItem[];
+  localImagePaths: string[];
 }
 
 const ALERT_META: Record<
@@ -66,11 +74,32 @@ function stripHtmlTags(html: string): string {
 export function renderMarkdownToHtml(
   rawMarkdown: string,
   parentSlashPath: string,
-  assetBaseUrl: string
+  assetBaseUrl: string,
+  imageVersions?: MarkdownImageVersionOptions
 ): RenderedMarkdownResult {
   const codeProtections: string[] = [];
   const mathTokens: string[] = [];
   const headings: HeadingItem[] = [];
+  const localImagePaths: string[] = [];
+  const seenLocalImageKeys = new Set<string>();
+
+  const resolveLocalImageUrl = (
+    rawSrc: string
+  ): { url: string; resolvedSlash: string; key: string } => {
+    const resolvedSlash = resolveRelativeSlashPath(parentSlashPath, rawSrc);
+    const key = normalizePathKey(resolvedSlash);
+    if (key && !seenLocalImageKeys.has(key)) {
+      seenLocalImageKeys.add(key);
+      localImagePaths.push(resolvedSlash);
+    }
+    const baseUrl = buildAssetStreamUrl(assetBaseUrl, resolvedSlash);
+    const rev = imageVersions?.byPath?.[key] ?? imageVersions?.defaultVersion;
+    return {
+      url: appendAssetVersion(baseUrl, rev),
+      resolvedSlash,
+      key,
+    };
+  };
 
   // 1. Protect fenced code blocks (3 or 4+ backticks/tildes) and inline code spans
   let text = rawMarkdown.replace(/\r\n/g, '\n');
@@ -193,17 +222,17 @@ export function renderMarkdownToHtml(
   };
 
   renderer.image = function ({ href, title, text: altText }) {
-    const resolvedSrc =
-      !href || isExternalUrl(href)
-        ? href || ''
-        : buildAssetStreamUrl(
-            assetBaseUrl,
-            resolveRelativeSlashPath(parentSlashPath, href)
-          );
+    let resolvedSrc = href || '';
+    let localAttr = '';
+    if (href && !isExternalUrl(href)) {
+      const resolved = resolveLocalImageUrl(href);
+      resolvedSrc = resolved.url;
+      localAttr = ` data-local-img-path="${escapeHtml(resolved.resolvedSlash)}"`;
+    }
     const titleAttr = title ? ` title="${escapeHtml(title)}"` : '';
     const caption = altText ? `<figcaption>${escapeHtml(altText)}</figcaption>` : '';
     return `<figure class="dp-figure">
-      <img src="${escapeHtml(resolvedSrc)}" alt="${escapeHtml(altText || '')}"${titleAttr} class="dp-zoomable-img" decoding="async" loading="lazy" />
+      <img src="${escapeHtml(resolvedSrc)}" alt="${escapeHtml(altText || '')}"${titleAttr}${localAttr} class="dp-zoomable-img" decoding="async" loading="lazy" />
       ${caption}
     </figure>`;
   };
@@ -238,11 +267,8 @@ export function renderMarkdownToHtml(
       if (isExternalUrl(srcVal) || srcVal.startsWith('http://127.0.0.1:')) {
         return full;
       }
-      const resolved = buildAssetStreamUrl(
-        assetBaseUrl,
-        resolveRelativeSlashPath(parentSlashPath, srcVal)
-      );
-      return `${pre}${escapeHtml(resolved)}${post}`;
+      const resolved = resolveLocalImageUrl(srcVal);
+      return `${pre}${escapeHtml(resolved.url)}${post}`;
     }
   );
 
@@ -250,5 +276,5 @@ export function renderMarkdownToHtml(
   html = html.replace(/@@DP_MATH_(\d+)@@/g, (_, i) => mathTokens[Number(i)] || '');
   html = html.replaceAll(ESCAPED_DOLLAR_TOKEN, '$');
 
-  return { html, headings };
+  return { html, headings, localImagePaths };
 }

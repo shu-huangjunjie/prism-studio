@@ -52,6 +52,7 @@ import {
 } from '@/utils/codeCompletions';
 import { extractCodeSymbols } from '@/utils/codeSymbols';
 import { formatFileSize } from '@/utils/pathUtils';
+import { useExternalFileWatch } from '@/hooks/useExternalFileWatch';
 
 export interface CodeJumpTarget {
   line: number;
@@ -67,6 +68,7 @@ export interface CodeEditorPaneProps {
   theme: ThemeMode;
   fontSize: number;
   isActive: boolean;
+  externalCheckTick?: number;
   workspaceDir?: string | null;
   jumpTarget?: CodeJumpTarget | null;
   onHeadingsChange?: (items: HeadingItem[]) => void;
@@ -294,6 +296,7 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
   theme,
   fontSize,
   isActive,
+  externalCheckTick = 0,
   workspaceDir,
   jumpTarget,
   onHeadingsChange,
@@ -331,10 +334,15 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
   const [error, setError] = useState<string | null>(null);
   const [statusToast, setStatusToast] = useState<string | null>(null);
   const [reloadTick, setReloadTick] = useState(0);
+  const [externalChangedOnDisk, setExternalChangedOnDisk] =
+    useState<boolean>(false);
 
   const editorViewRef = useRef<EditorView | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const lastAppliedJumpSeqRef = useRef<number>(-1);
+  const savedCodeRef = useRef<string>(savedCode);
+  savedCodeRef.current = savedCode;
+  const isDirtyRef = useRef<boolean>(false);
   const intelliSenseCtxRef = useRef<IntelliSenseExternalContext>({
     siblingModules: [],
     runtimePythonModules: {},
@@ -368,6 +376,46 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
   const isDirty = isScratchpad
     ? hasManualEdit && code.trim().length > 0
     : hasManualEdit && code !== savedCode;
+  isDirtyRef.current = isDirty;
+
+  // Real-time external disk sync (AGY / Codex / IDE edits update code live without clobbering unsaved edits)
+  const syncCodeFromDisk = useCallback(async () => {
+    if (isScratchpad) return;
+    try {
+      const latest = await readMarkdownDocument(filePath);
+      if (latest.content === savedCodeRef.current) return;
+      if (!isDirtyRef.current) {
+        const detectedLang =
+          latest.language || inferLanguageFromPath(latest.path, initialLanguage);
+        setLanguage(detectedLang);
+        setSavedCode(latest.content);
+        setCode(latest.content);
+        setSizeBytes(latest.sizeBytes);
+        setRawCompactBackup(null);
+        setFormattedBackup(null);
+        setShowingAutoFormatted(false);
+        setHasManualEdit(false);
+        setExternalChangedOnDisk(false);
+        setIndentSize(detectIndentStep(latest.content, detectedLang));
+        showToast('已同步最新修改');
+      } else {
+        setExternalChangedOnDisk(true);
+      }
+    } catch {
+      // Ignore transient lock while external writer flushes
+    }
+  }, [filePath, initialLanguage, isScratchpad, showToast]);
+
+  const { markLocalSave } = useExternalFileWatch({
+    filePath,
+    enabled: !isScratchpad,
+    isActive,
+    externalCheckTick,
+    allowEmpty: true,
+    onExternalChange: () => {
+      void syncCodeFromDisk();
+    },
+  });
 
   useEffect(() => {
     onDirtyChange?.(tabId, isDirty);
@@ -494,6 +542,7 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
     setFormattedBackup(null);
     setShowingAutoFormatted(false);
     setHasManualEdit(false);
+    setExternalChangedOnDisk(false);
 
     readMarkdownDocument(filePath)
       .then(async (doc) => {
@@ -663,8 +712,10 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
       }
 
       const res = await saveTextDocument(targetPath, code);
+      markLocalSave({ modifiedMs: res.modifiedMs, sizeBytes: res.sizeBytes });
       setSavedCode(code);
       setHasManualEdit(false);
+      setExternalChangedOnDisk(false);
       setRawCompactBackup(null);
       setFormattedBackup(null);
       setShowingAutoFormatted(false);
@@ -678,7 +729,7 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
     } catch (err) {
       setError(`保存失败：${String(err)}`);
     }
-  }, [code, filePath, isScratchpad, language, onSavedAs, showToast, tabId, workspaceDir]);
+  }, [code, filePath, isScratchpad, language, markLocalSave, onSavedAs, showToast, tabId, workspaceDir]);
 
   const canRun = RUNNABLE_SET.has(language);
 
@@ -1039,6 +1090,37 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
             ))}
         </div>
       </div>
+
+      {/* External Disk Change Banner (shown only when user has unsaved edits) */}
+      {externalChangedOnDisk && (
+        <div
+          data-code-external-banner="true"
+          className="px-3 py-1.5 border-b text-[11.5px] flex items-center justify-between gap-2 shrink-0 bg-amber-500/12 border-amber-500/35 text-amber-800 dark:text-amber-200"
+        >
+          <span>检测到外部已修改磁盘上的原文件，当前标签页存在未保存的编辑。</span>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                setExternalChangedOnDisk(false);
+                setHasManualEdit(false);
+                setReloadTick((t) => t + 1);
+                showToast('已从磁盘重新加载');
+              }}
+              className="px-2 py-0.5 rounded bg-amber-600 hover:bg-amber-700 text-white font-semibold text-[11px]"
+            >
+              重新加载最新内容
+            </button>
+            <button
+              type="button"
+              onClick={() => setExternalChangedOnDisk(false)}
+              className="px-2 py-0.5 rounded border border-amber-500/40 hover:bg-amber-500/15 text-[11px]"
+            >
+              保留当前编辑
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Auto-Formatted Compact Code Notice Banner */}
       {rawCompactBackup && !hasManualEdit && (

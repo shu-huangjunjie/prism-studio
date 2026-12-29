@@ -19,6 +19,7 @@ const mockNotebookInspectVariables = vi.fn();
 
 vi.mock('@/api/client', () => ({
   isTauriRuntime: () => mockIsTauri,
+  inspectPath: vi.fn().mockResolvedValue(null),
   readMarkdownDocument: (...args: unknown[]) => mockReadMarkdownDocument(...args),
   saveTextDocument: (...args: unknown[]) => mockSaveTextDocument(...args),
   pickSaveDocument: (...args: unknown[]) => mockPickSaveDocument(...args),

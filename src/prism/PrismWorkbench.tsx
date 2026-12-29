@@ -2887,6 +2887,7 @@ export const PrismWorkbench: React.FC<PrismWorkbenchProps> = ({
                 sizeBytes={tab.sizeBytes}
                 assetBaseUrl={assetBaseUrl}
                 isActive={isPaneFocusedAndActive}
+                externalCheckTick={externalFileCheckTick}
                 onOpenGeneratedMarkdown={(params) =>
                   handleOpenGeneratedMarkdown(ws.id, paneSide, params)
                 }
@@ -2897,6 +2898,8 @@ export const PrismWorkbench: React.FC<PrismWorkbenchProps> = ({
               filePath={tab.path}
               slashPath={tab.slashPath}
               assetBaseUrl={assetBaseUrl}
+              isActive={isPaneFocusedAndActive}
+              externalCheckTick={externalFileCheckTick}
             />
           ) : tab.kind === 'image' ? (
             <ImagePane
@@ -2906,6 +2909,7 @@ export const PrismWorkbench: React.FC<PrismWorkbenchProps> = ({
               sizeBytes={tab.sizeBytes}
               assetBaseUrl={assetBaseUrl}
               isActive={isPaneFocusedAndActive}
+              externalCheckTick={externalFileCheckTick}
               siblingImages={findSiblingImagesInTrees(ws.rootTrees, tab.path)}
               onNavigateImage={(nextImg) =>
                 navigateImageInPane(ws.id, paneSide, tab.id, nextImg)
@@ -2929,6 +2933,8 @@ export const PrismWorkbench: React.FC<PrismWorkbenchProps> = ({
                 language={tab.language}
                 sizeBytes={tab.sizeBytes}
                 assetBaseUrl={assetBaseUrl}
+                isActive={isPaneFocusedAndActive}
+                externalCheckTick={externalFileCheckTick}
               />
             </Suspense>
           ) : tab.kind === 'model3d' ? (
@@ -2949,6 +2955,8 @@ export const PrismWorkbench: React.FC<PrismWorkbenchProps> = ({
                 language={tab.language}
                 sizeBytes={tab.sizeBytes}
                 assetBaseUrl={assetBaseUrl}
+                isActive={isPaneFocusedAndActive}
+                externalCheckTick={externalFileCheckTick}
               />
             </Suspense>
           ) : tab.kind === 'office' ? (
@@ -2969,6 +2977,7 @@ export const PrismWorkbench: React.FC<PrismWorkbenchProps> = ({
                 sizeBytes={tab.sizeBytes}
                 assetBaseUrl={assetBaseUrl}
                 isActive={isPaneFocusedAndActive}
+                externalCheckTick={externalFileCheckTick}
                 onOpenGeneratedMarkdown={(params) =>
                   handleOpenGeneratedMarkdown(ws.id, paneSide, params)
                 }
@@ -2985,6 +2994,8 @@ export const PrismWorkbench: React.FC<PrismWorkbenchProps> = ({
               kind={tab.kind}
               language={tab.language}
               sizeBytes={tab.sizeBytes}
+              isActive={isPaneFocusedAndActive}
+              externalCheckTick={externalFileCheckTick}
               oversizedCodeWarning={tab.kind === 'code'}
               onForceOpenInCodeEditor={
                 tab.kind === 'code'
@@ -3015,6 +3026,8 @@ export const PrismWorkbench: React.FC<PrismWorkbenchProps> = ({
               <LazyCsvPreviewPane
                 filePath={tab.path}
                 name={tab.name}
+                isActive={isPaneFocusedAndActive}
+                externalCheckTick={externalFileCheckTick}
                 onSwitchToCodeEditor={() =>
                   setForceEditorTabIds((prev) => ({
                     ...prev,
@@ -3045,6 +3058,7 @@ export const PrismWorkbench: React.FC<PrismWorkbenchProps> = ({
                 theme={prefs.theme}
                 fontSize={prefs.fontSize}
                 isActive={isPaneFocusedAndActive}
+                externalCheckTick={externalFileCheckTick}
                 scrollTargetHeadingId={
                   isPaneFocusedAndActive ? scrollHeadingId : null
                 }
@@ -3098,6 +3112,7 @@ export const PrismWorkbench: React.FC<PrismWorkbenchProps> = ({
                 theme={prefs.theme}
                 fontSize={prefs.fontSize}
                 isActive={isPaneFocusedAndActive}
+                externalCheckTick={externalFileCheckTick}
                 workspaceDir={tabWorkspaceDir}
                 jumpTarget={
                   codeJumpState && codeJumpState.tabId === tab.id

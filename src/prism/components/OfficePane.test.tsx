@@ -14,6 +14,7 @@ const mockRevealInExplorer = vi.fn();
 
 vi.mock('@/api/client', () => ({
   isTauriRuntime: () => true,
+  inspectPath: vi.fn().mockResolvedValue(null),
   prepareOfficePdfPreview: (...args: unknown[]) => mockPreparePdf(...args),
   readOfficeStructuredPreview: (...args: unknown[]) => mockReadStructured(...args),
   openFileInSystem: (...args: unknown[]) => mockOpenExternal(...args),

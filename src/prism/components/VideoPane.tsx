@@ -20,7 +20,12 @@ import {
   saveBinaryFile,
 } from '@/api/client';
 import { FileBadge } from '@/components/FileBadge';
-import { buildAssetStreamUrl, formatFileSize } from '@/utils/pathUtils';
+import { useExternalFileWatch } from '@/hooks/useExternalFileWatch';
+import {
+  appendAssetVersion,
+  buildAssetStreamUrl,
+  formatFileSize,
+} from '@/utils/pathUtils';
 
 const AUDIO_EXTS = new Set(['mp3', 'wav', 'flac', 'm4a', 'ogg']);
 const PLAYBACK_RATES = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 2] as const;
@@ -42,6 +47,8 @@ export interface VideoPaneProps {
   language?: string;
   sizeBytes?: number;
   assetBaseUrl: string;
+  isActive?: boolean;
+  externalCheckTick?: number;
 }
 
 export const VideoPane: React.FC<VideoPaneProps> = ({
@@ -51,15 +58,19 @@ export const VideoPane: React.FC<VideoPaneProps> = ({
   language,
   sizeBytes,
   assetBaseUrl,
+  isActive = true,
+  externalCheckTick = 0,
 }) => {
   const ext = useMemo(() => {
     const idx = name.lastIndexOf('.');
     return idx > 0 ? name.slice(idx + 1).toLowerCase() : (language || '').toLowerCase();
   }, [language, name]);
   const isAudio = AUDIO_EXTS.has(ext);
+  const [reloadKey, setReloadKey] = useState(0);
+  const [liveSizeBytes, setLiveSizeBytes] = useState<number | undefined>(sizeBytes);
   const streamUrl = useMemo(
-    () => buildAssetStreamUrl(assetBaseUrl, slashPath),
-    [assetBaseUrl, slashPath]
+    () => appendAssetVersion(buildAssetStreamUrl(assetBaseUrl, slashPath), reloadKey),
+    [assetBaseUrl, reloadKey, slashPath]
   );
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -79,7 +90,25 @@ export const VideoPane: React.FC<VideoPaneProps> = ({
     setDimensions(null);
     setMediaError(null);
     setSnapshotNotice(null);
-  }, [filePath]);
+    setReloadKey(0);
+    setLiveSizeBytes(sizeBytes);
+  }, [filePath, sizeBytes]);
+
+  useExternalFileWatch({
+    filePath,
+    enabled: true,
+    isActive,
+    externalCheckTick,
+    debounceMs: 260,
+    allowEmpty: false,
+    onExternalChange: ({ modifiedMs, sizeBytes: nextSize }) => {
+      setLiveSizeBytes(nextSize);
+      setMediaError(null);
+      setReloadKey((prev) => Math.max(prev + 1, modifiedMs || Date.now()));
+      setSnapshotNotice('媒体文件已同步最新修改');
+      window.setTimeout(() => setSnapshotNotice(null), 2200);
+    },
+  });
 
   useEffect(() => {
     if (videoRef.current) {
@@ -170,9 +199,9 @@ export const VideoPane: React.FC<VideoPaneProps> = ({
               {dimensions.w}×{dimensions.h}
             </span>
           )}
-          {typeof sizeBytes === 'number' && sizeBytes > 0 && (
+          {typeof liveSizeBytes === 'number' && liveSizeBytes > 0 && (
             <span className="hidden xl:inline font-mono text-[10.5px] opacity-65 shrink-0">
-              {formatFileSize(sizeBytes)}
+              {formatFileSize(liveSizeBytes)}
             </span>
           )}
         </div>

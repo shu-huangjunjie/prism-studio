@@ -71,6 +71,7 @@ import {
   serializeNotebookJson,
 } from '@/utils/notebookUtils';
 import { slashToWindowsPath } from '@/utils/pathUtils';
+import { useExternalFileWatch } from '@/hooks/useExternalFileWatch';
 
 const LazyNotebookCellEditor = React.lazy(
   () => import('@/components/NotebookCellEditor')
@@ -103,6 +104,7 @@ export interface NotebookPaneProps {
   theme: ThemeMode;
   fontSize: number;
   isActive: boolean;
+  externalCheckTick?: number;
   scrollTargetHeadingId?: string | null;
   onHeadingsChange?: (items: HeadingItem[]) => void;
   runtimes: RuntimeProfile[];
@@ -129,6 +131,7 @@ export const NotebookPane: React.FC<NotebookPaneProps> = ({
   theme,
   fontSize,
   isActive,
+  externalCheckTick = 0,
   scrollTargetHeadingId,
   onHeadingsChange,
   runtimes,
@@ -212,9 +215,14 @@ export const NotebookPane: React.FC<NotebookPaneProps> = ({
   const [toast, setToast] = useState<string | null>(null);
   const [exportMenuOpen, setExportMenuOpen] = useState<boolean>(false);
   const [lightboxImg, setLightboxImg] = useState<string | null>(null);
+  const [externalChangedOnDisk, setExternalChangedOnDisk] =
+    useState<boolean>(false);
 
   const notebookRef = useRef<NotebookDocument>(notebook);
   notebookRef.current = notebook;
+  const savedSnapshotRef = useRef<string>(savedSnapshot);
+  savedSnapshotRef.current = savedSnapshot;
+  const isDirtyRef = useRef<boolean>(false);
   const kernelInfoRef = useRef<NotebookKernelInfo | null>(kernelInfo);
   kernelInfoRef.current = kernelInfo;
   const execQueueRef = useRef<string[]>([]);
@@ -335,6 +343,47 @@ export const NotebookPane: React.FC<NotebookPaneProps> = ({
     }
     return currentSerialized !== savedSnapshot;
   }, [currentSerialized, isScratchpad, loading, notebook.cells, savedSnapshot]);
+  isDirtyRef.current = isDirty;
+
+  // Real-time external disk sync for .ipynb notebooks
+  const syncNotebookFromDisk = useCallback(async () => {
+    if (isScratchpad) return;
+    try {
+      const loaded = await readMarkdownDocument(filePath);
+      const parsed = parseNotebookJson(loaded.content);
+      const canonical = serializeNotebookJson(parsed);
+      if (canonical === savedSnapshotRef.current) return;
+      if (!isDirtyRef.current) {
+        setNotebook(parsed);
+        setSavedSnapshot(canonical);
+        setDocName(loaded.name);
+        setParentSlashPath(loaded.parentSlashPath);
+        setActiveCellId((prev) =>
+          prev && parsed.cells.some((c) => c.id === prev)
+            ? prev
+            : (parsed.cells[0]?.id ?? null)
+        );
+        setExternalChangedOnDisk(false);
+        showToast('已同步最新 .ipynb 修改');
+      } else {
+        setExternalChangedOnDisk(true);
+      }
+    } catch {
+      // Ignore transient lock or partial JSON while external writer flushes
+    }
+  }, [filePath, isScratchpad, showToast]);
+
+  const { markLocalSave } = useExternalFileWatch({
+    filePath,
+    enabled: !isScratchpad,
+    isActive,
+    externalCheckTick,
+    debounceMs: 220,
+    allowEmpty: false,
+    onExternalChange: () => {
+      void syncNotebookFromDisk();
+    },
+  });
 
   useEffect(() => {
     onDirtyChange?.(tabId, isDirty);
@@ -788,8 +837,10 @@ export const NotebookPane: React.FC<NotebookPaneProps> = ({
       setIsSaving(true);
       try {
         const saved = await saveTextDocument(targetPath, serialized);
+        markLocalSave({ modifiedMs: saved.modifiedMs, sizeBytes: saved.sizeBytes });
         setSavedSnapshot(serialized);
         setDocName(saved.name);
+        setExternalChangedOnDisk(false);
         if (isScratchpad && onSavedAs) {
           onSavedAs(tabId, saved, 'notebook');
         }
@@ -807,6 +858,7 @@ export const NotebookPane: React.FC<NotebookPaneProps> = ({
       filePath,
       isSaving,
       isScratchpad,
+      markLocalSave,
       onSavedAs,
       showToast,
       tabId,
@@ -1372,6 +1424,35 @@ export const NotebookPane: React.FC<NotebookPaneProps> = ({
               </tbody>
             </table>
           )}
+        </div>
+      )}
+
+      {externalChangedOnDisk && (
+        <div
+          data-nb-external-banner="true"
+          className="px-4 py-1.5 border-b text-[11.5px] flex items-center justify-between gap-2 shrink-0 bg-amber-500/12 border-amber-500/35 text-amber-800 dark:text-amber-200"
+        >
+          <span>检测到外部已修改磁盘上的 .ipynb 文件，当前有未保存的编辑。</span>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                setExternalChangedOnDisk(false);
+                setReloadTick((t) => t + 1);
+                showToast('已从磁盘重新加载 Notebook');
+              }}
+              className="px-2 py-0.5 rounded bg-amber-600 hover:bg-amber-700 text-white font-semibold text-[11px]"
+            >
+              重新加载最新内容
+            </button>
+            <button
+              type="button"
+              onClick={() => setExternalChangedOnDisk(false)}
+              className="px-2 py-0.5 rounded border border-amber-500/40 hover:bg-amber-500/15 text-[11px]"
+            >
+              保留当前编辑
+            </button>
+          </div>
         </div>
       )}
 

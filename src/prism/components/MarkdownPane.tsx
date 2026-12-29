@@ -59,6 +59,7 @@ import {
   exportMarkdownToPdf,
   importClipboardMarkdownImages,
   importMarkdownImage,
+  inspectPath,
   isTauriRuntime,
   openInContextVault,
   pickImageFiles,
@@ -105,9 +106,18 @@ import {
   suggestSiblingPdfPath,
 } from '@/utils/markdownPdfExport';
 import { renderMarkdownToHtml } from '@/utils/markdownRenderer';
-import { formatFileSize, slashToWindowsPath } from '@/utils/pathUtils';
+import {
+  appendAssetVersion,
+  buildAssetStreamUrl,
+  formatFileSize,
+  slashToWindowsPath,
+} from '@/utils/pathUtils';
 import { isStaticRasterImagePath } from '@/utils/sharpImageRenderer';
-import { isPathInsideRoot, pathsEqual } from '@/utils/workspaceUtils';
+import {
+  isPathInsideRoot,
+  normalizePathKey,
+  pathsEqual,
+} from '@/utils/workspaceUtils';
 
 const LazyMarkdownSourceEditor = React.lazy(
   () => import('@/components/MarkdownSourceEditor')
@@ -370,6 +380,13 @@ export const MarkdownPane: React.FC<MarkdownPaneProps> = ({
   const [previewContent, setPreviewContent] = useState<string>('');
   const [error, setError] = useState<string | null>(null);
   const [reloadTick, setReloadTick] = useState(0);
+  const [imageRevs, setImageRevs] = useState<Record<string, number>>({});
+  const [imageGlobalRev, setImageGlobalRev] = useState<number>(0);
+  const localImagePathsRef = useRef<string[]>([]);
+  const knownImageMetaRef = useRef<
+    Map<string, { modifiedMs: number; sizeBytes: number }>
+  >(new Map());
+  const imageCheckInFlightRef = useRef<boolean>(false);
 
   const [viewMode, setViewMode] = useState<MarkdownViewMode>(loadSavedViewMode);
   const [splitRatio, setSplitRatio] = useState<number>(loadSavedSplitRatio);
@@ -984,6 +1001,133 @@ export const MarkdownPane: React.FC<MarkdownPaneProps> = ({
     }
   }, [filePath, isScratchpad, showToast]);
 
+  const bumpEmbeddedImageRevs = useCallback(
+    (
+      updates: Array<{
+        path: string;
+        rev: number;
+      }>,
+      notify = true
+    ) => {
+      if (updates.length === 0) return;
+      const revByKey = new Map<string, number>();
+      setImageRevs((prev) => {
+        const next = { ...prev };
+        for (const item of updates) {
+          const key = normalizePathKey(item.path);
+          if (!key) continue;
+          const prevRev = next[key] ?? 0;
+          const chosen = Math.max(prevRev + 1, item.rev);
+          next[key] = chosen;
+          revByKey.set(key, chosen);
+        }
+        return next;
+      });
+      if (assetBaseUrl) {
+        setLightboxSrc((prevSrc) => {
+          if (!prevSrc) return prevSrc;
+          const baseOnly = prevSrc.split('?')[0].split('#')[0];
+          for (const item of updates) {
+            const key = normalizePathKey(item.path);
+            const expectedBase = buildAssetStreamUrl(
+              assetBaseUrl,
+              item.path.replace(/\\/g, '/')
+            );
+            if (
+              baseOnly.toLowerCase() === expectedBase.toLowerCase()
+            ) {
+              return appendAssetVersion(
+                prevSrc,
+                revByKey.get(key) ?? item.rev
+              );
+            }
+          }
+          return prevSrc;
+        });
+      }
+      if (notify) {
+        showToast('图片已同步最新修改');
+      }
+    },
+    [assetBaseUrl, showToast]
+  );
+
+  // Check disk mtime/size of local images referenced by this Markdown doc and refresh only changed ones
+  const checkEmbeddedImagesOnDisk = useCallback(
+    async (opts?: { targetPaths?: string[]; forceOnMatch?: boolean; seedOnly?: boolean }) => {
+      if (!isTauriRuntime() || imageCheckInFlightRef.current) return;
+      const docImages = localImagePathsRef.current;
+      if (docImages.length === 0) return;
+
+      let candidates = docImages;
+      if (opts?.targetPaths && opts.targetPaths.length > 0) {
+        const targetKeys = new Set(
+          opts.targetPaths.map((p) => normalizePathKey(p)).filter(Boolean)
+        );
+        candidates = docImages.filter((p) => targetKeys.has(normalizePathKey(p)));
+        if (candidates.length === 0) return;
+      }
+
+      imageCheckInFlightRef.current = true;
+      try {
+        const toInspect = candidates.slice(0, 30);
+        const results = await Promise.all(
+          toInspect.map(async (slashPath) => {
+            try {
+              const desc = await inspectPath(slashToWindowsPath(slashPath));
+              return { slashPath, desc };
+            } catch {
+              return { slashPath, desc: null };
+            }
+          })
+        );
+
+        const changed: Array<{ path: string; rev: number }> = [];
+        const zeroByteRetryPaths: string[] = [];
+        for (const { slashPath, desc } of results) {
+          if (!desc) continue;
+          const key = normalizePathKey(slashPath);
+          const prev = knownImageMetaRef.current.get(key);
+          knownImageMetaRef.current.set(key, {
+            modifiedMs: desc.modifiedMs,
+            sizeBytes: desc.sizeBytes,
+          });
+          if (opts?.seedOnly) continue;
+          if (desc.sizeBytes === 0) {
+            if (opts?.forceOnMatch) {
+              zeroByteRetryPaths.push(slashPath);
+            }
+            continue;
+          }
+          const metaChanged =
+            prev !== undefined &&
+            (prev.modifiedMs !== desc.modifiedMs ||
+              prev.sizeBytes !== desc.sizeBytes);
+          if (metaChanged || opts?.forceOnMatch) {
+            changed.push({
+              path: slashPath,
+              rev: desc.modifiedMs || Date.now(),
+            });
+          }
+        }
+        if (changed.length > 0) {
+          bumpEmbeddedImageRevs(changed, true);
+        }
+        if (zeroByteRetryPaths.length > 0) {
+          window.setTimeout(() => {
+            void checkEmbeddedImagesOnDisk({
+              targetPaths: zeroByteRetryPaths,
+              forceOnMatch: true,
+            });
+          }, 280);
+        }
+      } finally {
+        imageCheckInFlightRef.current = false;
+      }
+    },
+    [bumpEmbeddedImageRevs]
+  );
+
   // Real-time OS file-content & directory listeners (kernel ReadDirectoryChangesW)
   useEffect(() => {
     if (isScratchpad || !isTauriRuntime()) return;
@@ -991,6 +1135,9 @@ export const MarkdownPane: React.FC<MarkdownPaneProps> = ({
     let unlistenModified: (() => void) | undefined;
     let unlistenTree: (() => void) | undefined;
     let checkTimer: number | null = null;
+    let imageTimer: number | null = null;
+    const pendingImagePaths = new Set<string>();
+    let pendingForceImages = false;
 
     const scheduleCheck = (delayMs: number) => {
       if (Date.now() - lastLocalSaveAtRef.current < 1400) return;
@@ -998,6 +1145,27 @@ export const MarkdownPane: React.FC<MarkdownPaneProps> = ({
       checkTimer = window.setTimeout(() => {
         checkTimer = null;
         void checkDiskForExternalUpdate();
+      }, delayMs);
+    };
+
+    const scheduleImageCheck = (
+      delayMs: number,
+      paths: string[],
+      forceOnMatch: boolean
+    ) => {
+      for (const p of paths) pendingImagePaths.add(p);
+      if (forceOnMatch) pendingForceImages = true;
+      if (imageTimer !== null) window.clearTimeout(imageTimer);
+      imageTimer = window.setTimeout(() => {
+        imageTimer = null;
+        const batch = Array.from(pendingImagePaths);
+        const force = pendingForceImages;
+        pendingImagePaths.clear();
+        pendingForceImages = false;
+        void checkEmbeddedImagesOnDisk({
+          targetPaths: batch.length > 0 ? batch : undefined,
+          forceOnMatch: force,
+        });
       }, delayMs);
     };
 
@@ -1014,6 +1182,31 @@ export const MarkdownPane: React.FC<MarkdownPaneProps> = ({
         if (matchedExact || matchedBroadcast) {
           scheduleCheck(120);
         }
+
+        // Also live-reload any embedded local image modified externally (e.g. regenerated PNG/SVG)
+        const docImages = localImagePathsRef.current;
+        if (docImages.length > 0) {
+          if (changedPaths.length > 0) {
+            const docImageKeys = new Set(
+              docImages.map((p) => normalizePathKey(p))
+            );
+            const matchedImgs = changedPaths.filter(
+              (p) =>
+                isImageFilePath(p) && docImageKeys.has(normalizePathKey(p))
+            );
+            if (matchedImgs.length > 0) {
+              scheduleImageCheck(180, matchedImgs, true);
+            }
+          } else if (
+            rootPath &&
+            (isPathInsideRoot(filePath, rootPath) ||
+              docImages.some((imgPath) =>
+                isPathInsideRoot(slashToWindowsPath(imgPath), rootPath)
+              ))
+          ) {
+            scheduleImageCheck(220, [], false);
+          }
+        }
       }
     )
       .then((fn) => {
@@ -1027,6 +1220,16 @@ export const MarkdownPane: React.FC<MarkdownPaneProps> = ({
       if (changedRoot && isPathInsideRoot(filePath, changedRoot)) {
         scheduleCheck(240);
       }
+      if (
+        changedRoot &&
+        localImagePathsRef.current.length > 0 &&
+        (isPathInsideRoot(filePath, changedRoot) ||
+          localImagePathsRef.current.some((imgPath) =>
+            isPathInsideRoot(slashToWindowsPath(imgPath), changedRoot)
+          ))
+      ) {
+        scheduleImageCheck(260, [], false);
+      }
     })
       .then((fn) => {
         if (disposed) fn();
@@ -1039,14 +1242,27 @@ export const MarkdownPane: React.FC<MarkdownPaneProps> = ({
       unlistenModified?.();
       unlistenTree?.();
       if (checkTimer !== null) window.clearTimeout(checkTimer);
+      if (imageTimer !== null) window.clearTimeout(imageTimer);
     };
-  }, [checkDiskForExternalUpdate, filePath, isScratchpad]);
+  }, [
+    checkDiskForExternalUpdate,
+    checkEmbeddedImagesOnDisk,
+    filePath,
+    isScratchpad,
+  ]);
 
   // Immediate refresh check when Agent mutates files, window regains focus, or user switches back to this tab
   useEffect(() => {
     if (isScratchpad || !doc || externalCheckTick <= 0) return;
     void checkDiskForExternalUpdate();
-  }, [checkDiskForExternalUpdate, doc, externalCheckTick, isScratchpad]);
+    void checkEmbeddedImagesOnDisk();
+  }, [
+    checkDiskForExternalUpdate,
+    checkEmbeddedImagesOnDisk,
+    doc,
+    externalCheckTick,
+    isScratchpad,
+  ]);
 
   const prevActiveRef = useRef<boolean>(isActive);
   useEffect(() => {
@@ -1054,8 +1270,15 @@ export const MarkdownPane: React.FC<MarkdownPaneProps> = ({
     prevActiveRef.current = isActive;
     if (becameActive && !isScratchpad && doc) {
       void checkDiskForExternalUpdate();
+      void checkEmbeddedImagesOnDisk();
     }
-  }, [checkDiskForExternalUpdate, doc, isActive, isScratchpad]);
+  }, [
+    checkDiskForExternalUpdate,
+    checkEmbeddedImagesOnDisk,
+    doc,
+    isActive,
+    isScratchpad,
+  ]);
 
   const handleReloadFromDisk = useCallback(() => {
     if (isScratchpad) return;
@@ -1067,13 +1290,37 @@ export const MarkdownPane: React.FC<MarkdownPaneProps> = ({
     }
     setExternalChangedOnDisk(false);
     setReloadTick((t) => t + 1);
+    setImageGlobalRev((v) => Math.max(v + 1, Date.now()));
     showToast('已从磁盘刷新');
   }, [isDirty, isScratchpad, showToast]);
 
   const rendered = useMemo(() => {
-    if (!doc) return { html: '', headings: [] };
-    return renderMarkdownToHtml(previewContent, doc.parentSlashPath, assetBaseUrl);
-  }, [doc, previewContent, assetBaseUrl]);
+    if (!doc) {
+      return { html: '', headings: [], localImagePaths: [] as string[] };
+    }
+    return renderMarkdownToHtml(
+      previewContent,
+      doc.parentSlashPath,
+      assetBaseUrl,
+      {
+        defaultVersion: imageGlobalRev,
+        byPath: imageRevs,
+      }
+    );
+  }, [doc, previewContent, assetBaseUrl, imageGlobalRev, imageRevs]);
+
+  localImagePathsRef.current = rendered.localImagePaths;
+
+  const localImagesSignature = useMemo(
+    () => rendered.localImagePaths.join('\n'),
+    [rendered.localImagePaths]
+  );
+
+  // Seed initial mtime/size baseline for embedded local images so future focus/watcher diffs are flicker-free
+  useEffect(() => {
+    if (!localImagesSignature) return;
+    void checkEmbeddedImagesOnDisk({ seedOnly: true });
+  }, [checkEmbeddedImagesOnDisk, localImagesSignature]);
 
   const wordStats = useMemo(
     () => estimateWordStats(draftContent),

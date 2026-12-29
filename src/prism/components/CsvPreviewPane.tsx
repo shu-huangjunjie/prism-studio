@@ -21,6 +21,7 @@ import {
   saveTextDocument,
 } from '@/api/client';
 import { FileBadge } from '@/components/FileBadge';
+import { useExternalFileWatch } from '@/hooks/useExternalFileWatch';
 
 const MAX_DISPLAY_ROWS = 2000;
 const SERIES_COLORS = ['#2563eb', '#10b981', '#f59e0b', '#ec4899'];
@@ -114,12 +115,16 @@ function parseFiniteNum(v: string): number | null {
 export interface CsvPreviewPaneProps {
   filePath: string;
   name: string;
+  isActive?: boolean;
+  externalCheckTick?: number;
   onSwitchToCodeEditor: () => void;
 }
 
 export const CsvPreviewPane: React.FC<CsvPreviewPaneProps> = ({
   filePath,
   name,
+  isActive = true,
+  externalCheckTick = 0,
   onSwitchToCodeEditor,
 }) => {
   const isTsv = name.toLowerCase().endsWith('.tsv');
@@ -138,22 +143,47 @@ export const CsvPreviewPane: React.FC<CsvPreviewPaneProps> = ({
   const [yCols, setYCols] = useState<number[]>([]);
   const svgRef = useRef<SVGSVGElement | null>(null);
 
-  const loadCsv = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      const doc = await readMarkdownDocument(filePath);
-      setRawText(doc.content || '');
-    } catch (err) {
-      setError(String(err));
-    } finally {
-      setLoading(false);
-    }
-  }, [filePath]);
+  const loadCsv = useCallback(
+    async (silent = false) => {
+      if (!silent) {
+        setLoading(true);
+        setError(null);
+      }
+      try {
+        const doc = await readMarkdownDocument(filePath);
+        setRawText(doc.content || '');
+        setError(null);
+        if (silent) {
+          setCopiedNotice('数据已同步更新');
+          window.setTimeout(() => setCopiedNotice(null), 2000);
+        }
+      } catch (err) {
+        if (!silent) {
+          setError(String(err));
+        }
+      } finally {
+        if (!silent) {
+          setLoading(false);
+        }
+      }
+    },
+    [filePath]
+  );
 
   useEffect(() => {
-    void loadCsv();
+    void loadCsv(false);
   }, [loadCsv]);
+
+  useExternalFileWatch({
+    filePath,
+    enabled: true,
+    isActive,
+    externalCheckTick,
+    allowEmpty: true,
+    onExternalChange: () => {
+      void loadCsv(true);
+    },
+  });
 
   const table = useMemo(
     () => parseDelimitedText(rawText, isTsv ? '\t' : ','),

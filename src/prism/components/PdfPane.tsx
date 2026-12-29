@@ -40,7 +40,12 @@ import type {
   PdfAnnotationType,
   PdfNormalizedRect,
 } from '@/types';
-import { buildAssetStreamUrl, formatFileSize } from '@/utils/pathUtils';
+import {
+  appendAssetVersion,
+  buildAssetStreamUrl,
+  formatFileSize,
+} from '@/utils/pathUtils';
+import { useExternalFileWatch } from '@/hooks/useExternalFileWatch';
 import {
   convertExtractedPdfToMarkdown,
   formatAnnotationsToMarkdown,
@@ -64,6 +69,7 @@ export interface PdfPaneProps {
   sizeBytes?: number;
   assetBaseUrl: string;
   isActive?: boolean;
+  externalCheckTick?: number;
   /** Original Office document path when previewing a cached Office->PDF render. */
   sourceFilePath?: string;
   /** Initial state of the right-hand annotations/outline sidebar (defaults to true). */
@@ -673,6 +679,7 @@ export const PdfPane: React.FC<PdfPaneProps> = ({
   sizeBytes,
   assetBaseUrl,
   isActive = true,
+  externalCheckTick = 0,
   sourceFilePath,
   defaultSidebarOpen = true,
   onOpenGeneratedMarkdown,
@@ -685,6 +692,11 @@ export const PdfPane: React.FC<PdfPaneProps> = ({
 
   const [useNativeIframe, setUseNativeIframe] = useState(false);
   const [reloadTick, setReloadTick] = useState(0);
+  const [liveSizeBytes, setLiveSizeBytes] = useState<number | undefined>(sizeBytes);
+  const versionedStreamUrl = useMemo(
+    () => appendAssetVersion(rawStreamUrl, reloadTick),
+    [rawStreamUrl, reloadTick]
+  );
 
   const [pdfDoc, setPdfDoc] = useState<PDFDocumentProxy | null>(null);
   const [pagesMeta, setPagesMeta] = useState<PageGeometry[]>([]);
@@ -695,6 +707,30 @@ export const PdfPane: React.FC<PdfPaneProps> = ({
   const [scale, setScale] = useState<number>(1.2);
   const [rotation, setRotation] = useState<number>(0);
   const [currentPage, setCurrentPage] = useState<number>(1);
+  const currentPageRef = useRef<number>(1);
+  currentPageRef.current = currentPage;
+  const preservePageOnNextLoadRef = useRef<boolean>(false);
+
+  useEffect(() => {
+    setReloadTick(0);
+    setLiveSizeBytes(sizeBytes);
+    preservePageOnNextLoadRef.current = false;
+  }, [filePath, sizeBytes]);
+
+  // Real-time external disk reload for standalone PDF files (OfficePane handles Office source files)
+  useExternalFileWatch({
+    filePath,
+    enabled: !sourceFilePath,
+    isActive,
+    externalCheckTick,
+    debounceMs: 260,
+    allowEmpty: false,
+    onExternalChange: ({ modifiedMs, sizeBytes: nextSize }) => {
+      setLiveSizeBytes(nextSize);
+      preservePageOnNextLoadRef.current = true;
+      setReloadTick((prev) => Math.max(prev + 1, modifiedMs || Date.now()));
+    },
+  });
   const [pageInput, setPageInput] = useState<string>('1');
   const [visiblePageSet, setVisiblePageSet] = useState<Set<number>>(
     () => new Set([1, 2, 3])
@@ -787,13 +823,15 @@ export const PdfPane: React.FC<PdfPaneProps> = ({
 
   // Load PDF Document via PDF.js
   useEffect(() => {
-    if (!rawStreamUrl || useNativeIframe) return;
+    if (!versionedStreamUrl || useNativeIframe) return;
     let cancelled = false;
+    const shouldPreservePage = preservePageOnNextLoadRef.current;
+    preservePageOnNextLoadRef.current = false;
     setLoadingPdf(true);
     setLoadError(null);
 
     const loadingTask = pdfjsLib.getDocument({
-      url: rawStreamUrl,
+      url: versionedStreamUrl,
       cMapUrl: './pdfjs/cmaps/',
       cMapPacked: true,
       standardFontDataUrl: './pdfjs/standard_fonts/',
@@ -819,17 +857,31 @@ export const PdfPane: React.FC<PdfPaneProps> = ({
           });
         }
         if (cancelled) return;
+        const targetPage = shouldPreservePage
+          ? Math.min(Math.max(1, currentPageRef.current), doc.numPages)
+          : 1;
         setPagesMeta(metas);
-        setCurrentPage(1);
-        setPageInput('1');
-        setVisiblePageSet(new Set([1, 2, 3]));
+        setCurrentPage(targetPage);
+        setPageInput(String(targetPage));
+        const initVisible = new Set<number>();
+        for (let p = Math.max(1, targetPage - 1); p <= Math.min(doc.numPages, targetPage + 2); p++) {
+          initVisible.add(p);
+        }
+        setVisiblePageSet(initVisible);
         setLoadingPdf(false);
 
-        // Fit width automatically if container is ready
-        const hostW = scrollContainerRef.current?.clientWidth || 0;
-        if (hostW > 240 && firstVp.width > 0) {
-          const ideal = Math.min(1.65, Math.max(0.75, (hostW - 64) / firstVp.width));
-          setScale(Math.round(ideal * 100) / 100);
+        if (shouldPreservePage && targetPage > 1) {
+          requestAnimationFrame(() => {
+            const el = pageElMapRef.current.get(targetPage);
+            if (el) el.scrollIntoView({ behavior: 'auto', block: 'start' });
+          });
+        } else {
+          // Fit width automatically if container is ready
+          const hostW = scrollContainerRef.current?.clientWidth || 0;
+          if (hostW > 240 && firstVp.width > 0) {
+            const ideal = Math.min(1.65, Math.max(0.75, (hostW - 64) / firstVp.width));
+            setScale(Math.round(ideal * 100) / 100);
+          }
         }
 
         // Resolve PDF outline bookmarks in background
@@ -868,7 +920,7 @@ export const PdfPane: React.FC<PdfPaneProps> = ({
       cancelled = true;
       void loadingTask.destroy();
     };
-  }, [rawStreamUrl, reloadTick, useNativeIframe]);
+  }, [versionedStreamUrl, useNativeIframe]);
 
   // Track visible pages & current page number during scroll
   const handleScroll = useCallback(() => {
@@ -1299,7 +1351,7 @@ export const PdfPane: React.FC<PdfPaneProps> = ({
   }, [annotations, onOpenGeneratedMarkdown, pdfBaseStem, pdfParentDir]);
 
   if (useNativeIframe) {
-    const nativeUrl = `${rawStreamUrl}#view=FitH`;
+    const nativeUrl = `${versionedStreamUrl}#view=FitH`;
     return (
       <div className="h-full w-full flex flex-col bg-slate-800">
         <div
@@ -1311,7 +1363,7 @@ export const PdfPane: React.FC<PdfPaneProps> = ({
           }}
         >
           <span className="truncate" title={filePath}>
-            📕 {pdfBaseStem}.pdf {sizeBytes ? `(${formatFileSize(sizeBytes)})` : ''} · 原生阅读与系统打印模式
+            📕 {pdfBaseStem}.pdf {liveSizeBytes ? `(${formatFileSize(liveSizeBytes)})` : ''} · 原生阅读与系统打印模式
           </span>
           <div className="flex items-center gap-1.5 shrink-0">
             <button
